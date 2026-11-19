@@ -31,10 +31,15 @@ import org.webrtc.RTCStatsReport
  *   jitterBufferDelay/jitterBufferEmittedCount（**抖动缓冲每帧平均驻留**）、framesReceived/
  *   framesDecoded/framesDropped、freezeCount/totalFreezesDuration、nackCount/pliCount
  * - outbound-rtp：framesEncoded、totalEncodeTime、bytesSent、totalPacketSendDelay/packetsSent
- *   （**发送队列平均排队时间**）、retransmittedPacketsSent、qpSum/qpSum 均值
+ *   （**发送队列平均排队时间**）、retransmittedPacketsSent、qpSum/qpSum 均值、
+ *   availableOutgoingBitrate（带宽估计）、targetBitrate（目标码率）、qualityLimitationReason
+ *   （质量受限原因：none/bandwidth/cpu）、frameWidth/Height（发送侧分辨率，用于观察降级）
+ * - codec：mimeType（实际视频编码，native so 无 codecName 字段）、hardware、powerEfficientEncoder
  * - remote-inbound-rtp：roundTripTime、fractionLost、jitter
  * - candidate-pair：currentRoundTripTime、state、nominated、localCandidateId/remoteCandidateId
  * - local-candidate / remote-candidate：candidateType、protocol（仅类型，不含地址）
+ *
+ * 单帧编解码耗时（encMs/decMs）由相邻两次采样的累计值差值 ÷ 帧数差求得，见 [perFrameMs]。
  *
  * 其中 `jbd`（抖动缓冲）与 `sendQ`（发送排队）是本类最关键的两个维护延迟指标：
  * 前者说明“帧到了但被压着不放”，后者说明“采集/编码端在排队等待发送”。
@@ -51,6 +56,15 @@ class WebRtcStatsProbe(
 
     /** 进程内累计的帧到达间隔样本，用于 P50/P95；只在回调线程写。 */
     private val frameIntervalsMs = ArrayList<Long>(MAX_INTERVAL_SAMPLES)
+
+    /**
+     * 相邻两次采样的累计编/解码耗时与帧数。totalEncodeTime/totalDecodeTime 是累计秒数，
+     * 单次采样读不到每帧耗时，必须用差值 ÷ 帧数差求得。仅在 getStats 回调线程读写。
+     */
+    private var prevEncodeSec: Double? = null
+    private var prevEncodeFrames: Long? = null
+    private var prevDecodeSec: Double? = null
+    private var prevDecodeFrames: Long? = null
 
     /**
      * 记录一次远端帧到达间隔（ms）。由 VideoSink.onFrame 调用。
@@ -122,6 +136,7 @@ class WebRtcStatsProbe(
         var bytesSent: Long? = null
         var jitterBufferMs: Double? = null
         var framesReceived: Long? = null
+        var framesDecoded: Long? = null
         var framesDropped: Long? = null
         var freezeCount: Long? = null
         var freezeSec: Double? = null
@@ -129,6 +144,12 @@ class WebRtcStatsProbe(
         var packetsSent: Long? = null
         var retransmitted: Long? = null
         var avgQp: Double? = null
+        var availableOutgoingBitrate: Double? = null
+        var targetBitrate: Double? = null
+        var qualityLimitationReason: String? = null
+        var codecMimeType: String? = null
+        var codecHardware: Boolean? = null
+        var codecPowerEfficient: Boolean? = null
         var candidateType: String? = null
         var protocol: String? = null
         var pairState: String? = null
@@ -143,6 +164,7 @@ class WebRtcStatsProbe(
                         frameHeight = integral(stat, "frameHeight") ?: frameHeight
                         num(stat, "totalDecodeTime")?.let { decodeMs = it }
                         framesReceived = integral(stat, "framesReceived") ?: framesReceived
+                        framesDecoded = integral(stat, "framesDecoded") ?: framesDecoded
                         framesDropped = integral(stat, "framesDropped") ?: framesDropped
                         freezeCount = integral(stat, "freezeCount") ?: freezeCount
                         num(stat, "totalFreezesDuration")?.let { freezeSec = it }
@@ -167,6 +189,17 @@ class WebRtcStatsProbe(
                         bytesSent = integral(stat, "bytesSent") ?: bytesSent
                         packetsSent = integral(stat, "packetsSent") ?: packetsSent
                         retransmitted = integral(stat, "retransmittedPacketsSent") ?: retransmitted
+                        // 带宽估计与目标码率：区分"码率不足"与"CPU 受限"的核心字段。
+                        availableOutgoingBitrate =
+                            num(stat, "availableOutgoingBitrate") ?: availableOutgoingBitrate
+                        targetBitrate = num(stat, "targetBitrate") ?: targetBitrate
+                        qualityLimitationReason =
+                            str(stat, "qualityLimitationReason") ?: qualityLimitationReason
+                        // 被控端本地发送分辨率：inbound 只有控制端才有，发送侧降级必须看这里。
+                        if (isVideo(stat)) {
+                            frameWidth = integral(stat, "frameWidth") ?: frameWidth
+                            frameHeight = integral(stat, "frameHeight") ?: frameHeight
+                        }
                         // totalPacketSendDelay 单位秒/包，即包在 pacer 发送队列中的平均排队时间。
                         val sendDelay = num(stat, "totalPacketSendDelay")
                         val sent = num(stat, "packetsSent")
@@ -178,6 +211,19 @@ class WebRtcStatsProbe(
                         if (qpSum != null && encoded != null && encoded > 0) {
                             avgQp = qpSum / encoded
                         }
+                    }
+                }
+
+                "codec" -> {
+                    // M150 native so 中无 codecName 字段，codec 实际名称只能通过 codec stat 的
+                    // mimeType 读取（形如 "video/H264" / "video/VP8"）。只关心视频 codec。
+                    val mime = str(stat, "mimeType")
+                    if (mime != null && mime.startsWith("video/", ignoreCase = true) &&
+                        codecMimeType == null
+                    ) {
+                        codecMimeType = mime
+                        codecHardware = bool(stat, "hardware")
+                        codecPowerEfficient = bool(stat, "powerEfficientEncoder")
                     }
                 }
 
@@ -200,8 +246,15 @@ class WebRtcStatsProbe(
             }
         }
 
-        // totalDecodeTime / totalEncodeTime 是累计秒数，单次采样无法直接得到每帧耗时，
-        // 这里仅透传累计值，UI/日志标注为 total 以免误读；每帧耗时需用相邻两次差值/帧数差计算。
+        // totalDecodeTime / totalEncodeTime 是累计秒数：用相邻两次采样的差值 ÷ 帧数差
+        // 得到每帧耗时（ms）。只有两侧数值都有效且帧数递增时才计算，否则保持 null。
+        val perFrameEncodeMs = perFrameMs(encodeMs, framesEncoded, prevEncodeSec, prevEncodeFrames)
+        val perFrameDecodeMs = perFrameMs(decodeMs, framesDecoded, prevDecodeSec, prevDecodeFrames)
+        prevEncodeSec = encodeMs
+        prevEncodeFrames = framesEncoded
+        prevDecodeSec = decodeMs
+        prevDecodeFrames = framesDecoded
+
         val (p50, p95) = frameIntervalPercentiles()
 
         return StatsSnapshot(
@@ -230,7 +283,35 @@ class WebRtcStatsProbe(
             packetsSent = packetsSent,
             retransmittedPackets = retransmitted,
             avgQp = avgQp,
+            availableOutgoingBitrate = availableOutgoingBitrate,
+            targetBitrate = targetBitrate,
+            qualityLimitationReason = qualityLimitationReason,
+            codecMimeType = codecMimeType,
+            codecHardware = codecHardware,
+            codecPowerEfficient = codecPowerEfficient,
+            perFrameEncodeMs = perFrameEncodeMs,
+            perFrameDecodeMs = perFrameDecodeMs,
         )
+    }
+
+    /**
+     * 由累计耗时/累计帧数的相邻差值求每帧毫秒数。
+     * @param totalSec 本次采样的累计秒数（totalEncodeTime / totalDecodeTime）
+     * @param frames 本次采样的累计帧数
+     * @param prevSec 上次采样的累计秒数
+     * @param prevFrames 上次采样的累计帧数
+     */
+    private fun perFrameMs(
+        totalSec: Double?,
+        frames: Long?,
+        prevSec: Double?,
+        prevFrames: Long?,
+    ): Double? {
+        if (totalSec == null || frames == null || prevSec == null || prevFrames == null) return null
+        val dSec = totalSec - prevSec
+        val dFrames = frames - prevFrames
+        if (dSec <= 0 || dFrames <= 0) return null
+        return dSec / dFrames * 1000.0
     }
 
     private fun frameIntervalPercentiles(): Pair<Long?, Long?> {
@@ -296,6 +377,26 @@ class WebRtcStatsProbe(
             s.freezeCount?.let { append(" freeze=").append(it) }
             s.avgQp?.let { append(" qp=").append(String.format(l, "%.0f", it)) }
             s.retransmittedPackets?.let { if (it > 0) append(" rtx=").append(it) }
+            // 画质/瓶颈诊断字段：avail=带宽估计、limit=质量受限原因、tgt=目标码率、
+            // codec=实际视频编码（含硬软标）、encMs/decMs=相邻采样的单帧编解码耗时。
+            s.availableOutgoingBitrate?.let {
+                append(" avail=").append(String.format(l, "%.0fk", it / 1000.0))
+            }
+            s.qualityLimitationReason?.let { append(" limit=").append(it) }
+            s.targetBitrate?.let {
+                append(" tgt=").append(String.format(l, "%.0fk", it / 1000.0))
+            }
+            s.codecMimeType?.let { mime ->
+                append(" codec=").append(mime)
+                s.codecHardware?.let { append("/hw=").append(it) }
+                s.codecPowerEfficient?.let { append("/eff=").append(it) }
+            }
+            s.perFrameEncodeMs?.let {
+                append(" encMs=").append(String.format(l, "%.1f", it))
+            }
+            s.perFrameDecodeMs?.let {
+                append(" decMs=").append(String.format(l, "%.1f", it))
+            }
             append(" pair=").append(s.candidateType ?: "-").append('/').append(s.protocol ?: "-")
             if (s.pairState != null) append(" state=").append(s.pairState)
         }
@@ -338,6 +439,22 @@ class WebRtcStatsProbe(
         val packetsSent: Long? = null,
         val retransmittedPackets: Long? = null,
         val avgQp: Double? = null,
+        /** outbound-rtp.availableOutgoingBitrate：带宽估计（bps）。 */
+        val availableOutgoingBitrate: Double? = null,
+        /** outbound-rtp.targetBitrate：编码器目标码率（bps）。 */
+        val targetBitrate: Double? = null,
+        /** outbound-rtp.qualityLimitationReason：none / bandwidth / cpu / other。 */
+        val qualityLimitationReason: String? = null,
+        /** codec stat 的 mimeType（如 video/H264）；native so 无 codecName，只能走这里。 */
+        val codecMimeType: String? = null,
+        /** 该 codec 是否硬件实现。 */
+        val codecHardware: Boolean? = null,
+        /** 该 codec 是否省电编码器。 */
+        val codecPowerEfficient: Boolean? = null,
+        /** 相邻两次采样的单帧编码耗时（ms）；用于判断是否 CPU 受限。 */
+        val perFrameEncodeMs: Double? = null,
+        /** 相邻两次采样的单帧解码耗时（ms）。 */
+        val perFrameDecodeMs: Double? = null,
     )
 
     private companion object {

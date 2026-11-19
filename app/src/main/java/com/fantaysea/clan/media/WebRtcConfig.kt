@@ -49,6 +49,27 @@ object WebRtcConfig {
     const val LOW_LATENCY_PROFILE = true
 
     /**
+     * 画质档位；仅在 [LOW_LATENCY_PROFILE] = true 时生效。
+     *
+     * - 0 = 延迟优化提交（9ca498b）里的当前值，一键回退画质用；
+     * - 1 = 均衡（默认推荐）：采集长边 1600、码率适度上调，配合 H.264 硬编；
+     * - 2 = 清晰优先（A/B 用）：采集长边 1920、码率进一步上调。
+     *
+     * 任何档位都不触碰 [FIELD_TRIALS]：playout=0 的延迟优化恒定生效。
+     * 模糊问题在延迟优化之前就存在，根因是采集端 1280 长边下采样与从未指定 codec，
+     * 因此本档位专门针对这两个恒定根因，不回退任何延迟参数。
+     */
+    const val QUALITY_TIER = 1
+
+    /**
+     * 是否通过 [org.webrtc.RtpTransceiver.setCodecPreferences] 优先 H.264 High Profile。
+     *
+     * 默认 codec 顺序由 libwebrtc 决定（通常 VP8 优先），Android ARM 上 VP8 多为软编，
+     * 同码率清晰度低于硬件 H.264 HP。置 false 可回到默认协商（可单独 A/B）。
+     */
+    const val PREFER_H264_HIGH_PROFILE = true
+
+    /**
      * 屏幕共享的码率上下限；控制端只收不发，因此只在发送侧生效。
      *
      * 低延迟目标下刻意压低上限：原值 1.5M/3M 在移动端软编或弱硬编设备上会把帧堆在编码队列里，
@@ -71,6 +92,53 @@ object WebRtcConfig {
 
     /** 与 [CAPTURE_FPS] 保持一致，否则编码器会把超出部分排队或丢弃。 */
     const val SENDER_MAX_FRAMERATE = CAPTURE_FPS
+
+    // ── 画质档位派生值 ─────────────────────────────────────────
+    // 原常量（MAX_CAPTURE_LONG_SIDE / START_、MAX_、SENDER_MAX_BITRATE_BPS）保留为 tier0 的
+    // 文档值与兼容引用；实际生效值一律走下面的 accessor，便于单个 QUALITY_TIER 开关整体回退。
+
+    private const val LONG_SIDE_TIER2 = 1920
+    private const val LONG_SIDE_TIER1 = 1600
+
+    /**
+     * 当前采集长边。tier0 回退到历史值 1280；tier1=1600、tier2=1920。
+     *
+     * 长边 3120 的手机屏，1280/1600/1920 分别得到宽 590/738/886（偶数化后），
+     * 像素数相对基线 +0% / +56% / +125%。只有提高采集长边才能恢复文字笔画。
+     */
+    val captureLongSide: Int
+        get() = when {
+            !LOW_LATENCY_PROFILE || QUALITY_TIER == 0 -> MAX_CAPTURE_LONG_SIDE
+            QUALITY_TIER == 2 -> LONG_SIDE_TIER2
+            else -> LONG_SIDE_TIER1
+        }
+
+    /** 当前起始码率；tier1/2 按像素倍率上调，避免分辨率提升后每像素比特数下降。 */
+    val startBitrateBps: Int
+        get() = when {
+            !LOW_LATENCY_PROFILE -> 1_500_000
+            QUALITY_TIER == 0 -> START_VIDEO_BITRATE_BPS
+            QUALITY_TIER == 2 -> 2_400_000
+            else -> 1_800_000
+        }
+
+    /** 当前码率分配器上限。 */
+    val maxBitrateBps: Int
+        get() = when {
+            !LOW_LATENCY_PROFILE -> 3_000_000
+            QUALITY_TIER == 0 -> MAX_VIDEO_BITRATE_BPS
+            QUALITY_TIER == 2 -> 3_400_000
+            else -> 2_600_000
+        }
+
+    /** 当前下发到编码器的硬上限；与 [startBitrateBps] 对齐。 */
+    val senderMaxBitrateBps: Int
+        get() = when {
+            !LOW_LATENCY_PROFILE -> SENDER_MAX_BITRATE_BPS
+            QUALITY_TIER == 0 -> SENDER_MAX_BITRATE_BPS
+            QUALITY_TIER == 2 -> 2_400_000
+            else -> 1_800_000
+        }
 
     /**
      * 低延迟 field trials。

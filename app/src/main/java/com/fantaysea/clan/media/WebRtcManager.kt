@@ -383,6 +383,8 @@ class WebRtcManager(
                 MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
                 RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY),
             )
+            // 必须在 createOffer 前设定 codec 偏好，否则 SDP m-line 顺序已定。
+            applyPreferredCodecs(handle.peerConnection, SessionRole.CONTROLLER)
             synchronized(sessionLock) {
                 if (currentSession === session && !session.closing) {
                     _state.value = WebRtcState.Negotiating
@@ -432,6 +434,8 @@ class WebRtcManager(
             handle.captureHeight = height
 
             handle.peerConnection.addTrack(videoTrack)
+            // 必须在 createAnswer 前设定 codec 偏好，否则 SDP m-line 顺序已定。
+            applyPreferredCodecs(handle.peerConnection, SessionRole.CONTROLLED)
             applyLowLatencySenderParams(handle.peerConnection, videoTrack)
             videoSource.adaptOutputFormat(width, height, WebRtcConfig.CAPTURE_FPS)
             capturer.startCapture(width, height, WebRtcConfig.CAPTURE_FPS)
@@ -964,8 +968,8 @@ class WebRtcManager(
                     runCatching {
                         handle.peerConnection.setBitrate(
                             WebRtcConfig.MIN_VIDEO_BITRATE_BPS,
-                            WebRtcConfig.START_VIDEO_BITRATE_BPS,
-                            WebRtcConfig.MAX_VIDEO_BITRATE_BPS,
+                            WebRtcConfig.startBitrateBps,
+                            WebRtcConfig.maxBitrateBps,
                         )
                     }
                     // 协商完成后 encodings 才真正带上 SSRC/参数，这里再下发一次确保生效。
@@ -1078,7 +1082,54 @@ class WebRtcManager(
         }
     }
 
-    // ── 采集尺寸 ──────────────────────────────────────────────
+    // ── 编码约束与 codec 偏好 ─────────────────────────────────
+
+    /**
+     * 通过 transceiver 的 codec 偏好，把 H.264 High Profile 排到协商列表最前。
+     *
+     * 背景：从项目初始到现在都没有调用 setCodecPreferences，SDP m-line 顺序由 libwebrtc
+     * 默认决定（通常 VP8 优先）。Android ARM 上 VP8 多为 libvpx 软编，同码率下文字清晰度
+     * 低于硬件 H.264 High Profile（CABAC + 8x8 变换对文字边缘尤其有利），且单帧 CPU 更高。
+     * 排序策略：H264 HP → H264 其他档（Main/Baseline 兜底）→ VP8/VP9（保证任意一端不支持
+     * H264 时仍能协商成功，绝不黑屏）。
+     *
+     * 必须在 createOffer / createAnswer 之前调用：偏好写入 transceiver 后会影响后续生成的
+     * SDP m-line 顺序。任一步失败只 warn，不阻断建连——回退到默认协商不会比现状更差。
+     */
+    private fun applyPreferredCodecs(pc: PeerConnection, role: SessionRole) {
+        if (!WebRtcConfig.LOW_LATENCY_PROFILE || !WebRtcConfig.PREFER_H264_HIGH_PROFILE) return
+        runCatching {
+            val factory = peerConnectionFactory ?: return@runCatching
+            // 被控端只发不收（sender capabilities），控制端只收不发（receiver capabilities）。
+            val caps = if (role == SessionRole.CONTROLLED) {
+                factory.getRtpSenderCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO)
+            } else {
+                factory.getRtpReceiverCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO)
+            }
+            val h264 = caps.codecs.filter { it.name.equals("H264", ignoreCase = true) }
+            if (h264.isEmpty()) return@runCatching
+            // profile-level-id 前两位 "64" = High Profile，"4d" = Main Profile。
+            val high = h264.filter {
+                it.parameters?.get("profile-level-id")?.startsWith("64", ignoreCase = true) == true
+            }
+            val preferred = high +
+                h264.filter { it !in high } +
+                caps.codecs.filter { !it.name.equals("H264", true) }
+            pc.transceivers
+                .filter { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO }
+                .forEach { trx ->
+                    val err = trx.setCodecPreferences(preferred)
+                    Log.i(
+                        TAG,
+                        "codec prefs role=${role.name} isError=${err.isError()} " +
+                            "high=${high.size} h264=${h264.size} " +
+                            "order=${preferred.map { it.name }.distinct()}",
+                    )
+                }
+        }.onFailure { error ->
+            Log.w(TAG, "apply codec preferences failed: ${error.message}")
+        }
+    }
 
     /**
      * 给视频发送端下发低延迟编码约束。
@@ -1098,19 +1149,22 @@ class WebRtcManager(
             params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
             params.encodings.firstOrNull()?.let { encoding ->
                 encoding.maxFramerate = WebRtcConfig.SENDER_MAX_FRAMERATE
-                encoding.maxBitrateBps = WebRtcConfig.SENDER_MAX_BITRATE_BPS
+                encoding.maxBitrateBps = WebRtcConfig.senderMaxBitrateBps
             }
             val applied = sender.setParameters(params)
             Log.i(
                 TAG,
                 "low-latency sender params applied=$applied " +
-                    "maxBitrate=${WebRtcConfig.SENDER_MAX_BITRATE_BPS} " +
-                    "maxFps=${WebRtcConfig.SENDER_MAX_FRAMERATE}",
+                    "maxBitrate=${WebRtcConfig.senderMaxBitrateBps} " +
+                    "maxFps=${WebRtcConfig.SENDER_MAX_FRAMERATE} " +
+                    "tier=${WebRtcConfig.QUALITY_TIER}",
             )
         }.onFailure { error ->
             Log.w(TAG, "apply low-latency sender params failed: ${error.message}")
         }
     }
+
+    // ── 采集尺寸 ──────────────────────────────────────────────
 
     private fun captureSize(): Pair<Int, Int> {
         val bounds = runCatching {
@@ -1127,8 +1181,9 @@ class WebRtcManager(
             height = metrics.heightPixels
         }
         val longSide = maxOf(width, height).coerceAtLeast(1)
-        val scale = if (longSide > WebRtcConfig.MAX_CAPTURE_LONG_SIDE) {
-            WebRtcConfig.MAX_CAPTURE_LONG_SIDE.toFloat() / longSide
+        val captureLongSide = WebRtcConfig.captureLongSide
+        val scale = if (longSide > captureLongSide) {
+            captureLongSide.toFloat() / longSide
         } else {
             1f
         }
