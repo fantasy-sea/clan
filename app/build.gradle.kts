@@ -6,33 +6,37 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-// 优先使用 -PCLAN_API_BASE_URL / Gradle 用户目录的 CLAN_API_BASE_URL；
-// 其次读取 gitignored 的 local.properties `clan.apiBaseUrl`，方便同一台开发机固定局域网地址。
-val localClanApiBaseUrl = providers.provider {
+// 读取 gitignored 的 local.properties：`-P` 命令行属性优先，local.properties 作为本机固定值。
+val localClanProps: Properties = run {
     val localFile = rootProject.file("local.properties")
-    if (!localFile.isFile) {
-        ""
+    if (localFile.isFile) {
+        Properties().apply { localFile.inputStream().use { load(it) } }
     } else {
-        Properties().apply {
-            localFile.inputStream().use { load(it) }
-        }.getProperty("clan.apiBaseUrl").orEmpty()
+        Properties()
     }
 }
+fun localClanProperty(key: String) = providers.provider { localClanProps.getProperty(key).orEmpty() }
+
 val configuredClanApiBaseUrl = providers.gradleProperty("CLAN_API_BASE_URL")
-    .orElse(localClanApiBaseUrl)
+    .orElse(localClanProperty("clan.apiBaseUrl"))
     .map { it.trim() }
     .filter { it.isNotEmpty() }
     .map { if (it.endsWith('/')) it else "$it/" }
 val debugClanApiBaseUrl = configuredClanApiBaseUrl.orElse("http://192.168.110.2:8080/")
 val releaseClanApiBaseUrl = configuredClanApiBaseUrl.orElse("https://100.67.246.110:8080/")
 
-// WebRTC ICE 配置：默认 STUN 只负责 NAT 反射地址发现，媒体仍走 P2P；
-// 对称 NAT/跨运营商场景需要通过 -PCLAN_TURN_URL 等属性配置独立 TURN。
+// WebRTC ICE 配置：STUN 只负责 NAT 反射地址发现；跨运营商/对称 NAT 必须配置独立 TURN，
+// 否则双方只有 host 候选，无法建立媒体连接（信令仍正常，最终触发服务端 120s 连接超时）。
+// 优先级：-P 命令行 > local.properties > 默认值。
 val configuredStunUrls = providers.gradleProperty("CLAN_STUN_URLS")
+    .orElse(localClanProperty("clan.stunUrls"))
     .orElse("stun:stun.l.google.com:19302")
-val configuredTurnUrl = providers.gradleProperty("CLAN_TURN_URL").orElse("")
-val configuredTurnUsername = providers.gradleProperty("CLAN_TURN_USERNAME").orElse("")
-val configuredTurnPassword = providers.gradleProperty("CLAN_TURN_PASSWORD").orElse("")
+val configuredTurnUrl = providers.gradleProperty("CLAN_TURN_URL")
+    .orElse(localClanProperty("clan.turnUrl")).orElse("")
+val configuredTurnUsername = providers.gradleProperty("CLAN_TURN_USERNAME")
+    .orElse(localClanProperty("clan.turnUsername")).orElse("")
+val configuredTurnPassword = providers.gradleProperty("CLAN_TURN_PASSWORD")
+    .orElse(localClanProperty("clan.turnPassword")).orElse("")
 val buildConfigString: (String) -> String = { value ->
     "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 }

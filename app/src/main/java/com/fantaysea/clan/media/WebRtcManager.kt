@@ -27,6 +27,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.webrtc.DataChannel
@@ -39,7 +40,9 @@ import org.webrtc.MediaStream
 import org.webrtc.MediaStreamTrack
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpParameters
 import org.webrtc.RtpReceiver
+import org.webrtc.RtpSender
 import org.webrtc.RtpTransceiver
 import org.webrtc.ScreenCapturerAndroid
 import org.webrtc.SdpObserver
@@ -124,6 +127,10 @@ class WebRtcManager(
 
     private val _remoteVideoSize = MutableStateFlow<RemoteVideoSize?>(null)
     val remoteVideoSize: StateFlow<RemoteVideoSize?> = _remoteVideoSize.asStateFlow()
+
+    /** 延迟诊断快照；供 adb 日志与可选调试 UI 使用，不参与业务逻辑。 */
+    private val _statsSnapshot = MutableStateFlow(WebRtcStatsProbe.StatsSnapshot())
+    val statsSnapshot: StateFlow<WebRtcStatsProbe.StatsSnapshot> = _statsSnapshot.asStateFlow()
 
     private val remoteVideoHealth = RemoteVideoHealthTracker()
     private val _remoteVideoState = MutableStateFlow<RemoteVideoState>(RemoteVideoState.Idle)
@@ -321,8 +328,11 @@ class WebRtcManager(
             PeerConnectionFactory.initialize(
                 PeerConnectionFactory.InitializationOptions.builder(appContext)
                     .setEnableInternalTracer(false)
+                    // 低延迟 field trials（进程级，必须在 initialize 时注入）。
+                    .setFieldTrials(WebRtcConfig.FIELD_TRIALS)
                     .createInitializationOptions(),
             )
+            Log.i(TAG, "webrtc fieldTrials=${WebRtcConfig.FIELD_TRIALS}")
             val egl = EglBase.create()
             val encoderFactory = DefaultVideoEncoderFactory(egl.eglBaseContext, true, true)
             val decoderFactory = DefaultVideoDecoderFactory(egl.eglBaseContext)
@@ -349,7 +359,11 @@ class WebRtcManager(
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
             rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
-            enableCpuOveruseDetection = false
+            // 屏幕共享编码负载高：开启后 WebRTC 会降分辨率/帧率保时延，
+            // 而不是把帧堆在编码队列里让画面持续滞后。低延迟 profile 关闭时保持旧行为。
+            enableCpuOveruseDetection = WebRtcConfig.LOW_LATENCY_PROFILE
+            // 预先生成候选，缩短建连时间；不参与稳态媒体链路。
+            iceCandidatePoolSize = 2
             screencastMinBitrate = WebRtcConfig.MIN_VIDEO_BITRATE_BPS
         }
         val peerConnection = factory.createPeerConnection(configuration, createPeerObserver(session))
@@ -418,6 +432,7 @@ class WebRtcManager(
             handle.captureHeight = height
 
             handle.peerConnection.addTrack(videoTrack)
+            applyLowLatencySenderParams(handle.peerConnection, videoTrack)
             videoSource.adaptOutputFormat(width, height, WebRtcConfig.CAPTURE_FPS)
             capturer.startCapture(width, height, WebRtcConfig.CAPTURE_FPS)
 
@@ -926,6 +941,19 @@ class WebRtcManager(
                 handle.reconnectJob?.cancel()
                 handle.reconnectJob = null
                 _state.value = WebRtcState.Connected
+                // 启动延迟观测：CONNECTED 起周期采样 getStats。
+                if (handle.statsProbe == null) {
+                    val probe = WebRtcStatsProbe(
+                        scope = scope,
+                        pcProvider = { handle.peerConnection },
+                        roleName = { session.role.name },
+                    )
+                    handle.statsProbe = probe
+                    handle.statsCollectJob = scope.launch {
+                        probe.snapshot.collect { _statsSnapshot.value = it }
+                    }
+                }
+                handle.statsProbe?.start()
                 if (session.role == SessionRole.CONTROLLER &&
                     _remoteVideoState.value == RemoteVideoState.Idle
                 ) {
@@ -940,6 +968,10 @@ class WebRtcManager(
                             WebRtcConfig.MAX_VIDEO_BITRATE_BPS,
                         )
                     }
+                    // 协商完成后 encodings 才真正带上 SSRC/参数，这里再下发一次确保生效。
+                    handle.localVideoTrack?.let { track ->
+                        applyLowLatencySenderParams(handle.peerConnection, track)
+                    }
                 }
                 reportConnected(session, handle)
             }
@@ -951,6 +983,8 @@ class WebRtcManager(
                     remoteVideoHealth.reset()
                     _remoteVideoState.value = RemoteVideoState.WaitingFirstFrame
                 }
+                handle.statsProbe?.stop()
+                handle.lastFrameAtMs = 0L
                 _state.value = WebRtcState.Reconnecting
                 handle.reconnectJob = scope.launch {
                     delay(WebRtcConfig.RECONNECT_GRACE_MS)
@@ -966,7 +1000,10 @@ class WebRtcManager(
             }
 
             PeerConnection.PeerConnectionState.FAILED,
-            PeerConnection.PeerConnectionState.CLOSED -> failSession(session, "视频连接失败")
+            PeerConnection.PeerConnectionState.CLOSED -> {
+                handle.statsProbe?.stop()
+                failSession(session, "视频连接失败")
+            }
 
             else -> Unit
         }
@@ -995,7 +1032,12 @@ class WebRtcManager(
                     if (frame == null) return
                     // 会话结束后仍可能有少量在途帧，不能借它们把状态改回“可操作”。
                     if (!isCurrent(session)) return
-                    remoteVideoHealth.onFrame(SystemClock.elapsedRealtime())
+                    val frameAtMs = SystemClock.elapsedRealtime()
+                    remoteVideoHealth.onFrame(frameAtMs)
+                    // 帧到达间隔 P50/P95：区分「帧没到（网络/编码）」与「渲染线程卡住」。
+                    val lastAt = handle.lastFrameAtMs
+                    if (lastAt > 0L) handle.statsProbe?.recordFrameInterval(frameAtMs - lastAt)
+                    handle.lastFrameAtMs = frameAtMs
                     if (session.role == SessionRole.CONTROLLER &&
                         _state.value is WebRtcState.Connected &&
                         _remoteVideoState.value != RemoteVideoState.Streaming
@@ -1037,6 +1079,38 @@ class WebRtcManager(
     }
 
     // ── 采集尺寸 ──────────────────────────────────────────────
+
+    /**
+     * 给视频发送端下发低延迟编码约束。
+     *
+     * - `MAINTAIN_FRAMERATE`：带宽不足时优先降分辨率而不是降帧率，远程操作的“跟手”感依赖帧率。
+     * - `maxFramerate` 与采集帧率对齐，避免编码器按更高帧率排队。
+     * - `maxBitrate` 与码率上限一致，限制突发导致的发送侧排队。
+     *
+     * 参数下发失败不阻断建连：拿不到 sender 或 native 拒绝时只是回到默认行为。
+     */
+    private fun applyLowLatencySenderParams(pc: PeerConnection, track: VideoTrack) {
+        if (!WebRtcConfig.LOW_LATENCY_PROFILE) return
+        runCatching {
+            val sender: RtpSender = pc.senders.firstOrNull { it.track()?.id() == track.id() }
+                ?: return@runCatching
+            val params = sender.parameters ?: return@runCatching
+            params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
+            params.encodings.firstOrNull()?.let { encoding ->
+                encoding.maxFramerate = WebRtcConfig.SENDER_MAX_FRAMERATE
+                encoding.maxBitrateBps = WebRtcConfig.SENDER_MAX_BITRATE_BPS
+            }
+            val applied = sender.setParameters(params)
+            Log.i(
+                TAG,
+                "low-latency sender params applied=$applied " +
+                    "maxBitrate=${WebRtcConfig.SENDER_MAX_BITRATE_BPS} " +
+                    "maxFps=${WebRtcConfig.SENDER_MAX_FRAMERATE}",
+            )
+        }.onFailure { error ->
+            Log.w(TAG, "apply low-latency sender params failed: ${error.message}")
+        }
+    }
 
     private fun captureSize(): Pair<Int, Int> {
         val bounds = runCatching {
@@ -1157,6 +1231,10 @@ class WebRtcManager(
         cancelNegotiationWatchdog(handle)
         handle.reconnectJob?.cancel()
         handle.reconnectJob = null
+        handle.statsProbe?.stop()
+        handle.statsProbe = null
+        handle.statsCollectJob?.cancel()
+        handle.statsCollectJob = null
 
         val remoteTrack = handle.remoteVideoTrack
         if (remoteTrack != null) {
@@ -1226,6 +1304,14 @@ class WebRtcManager(
         var negotiationJob: Job? = null
         var remoteNegotiationSeen = false
         val connectedReported = AtomicBoolean(false)
+
+        /** 延迟诊断探针；只在 PeerConnection 生命周期内存在。 */
+        var statsProbe: WebRtcStatsProbe? = null
+        var statsCollectJob: Job? = null
+
+        /** 上一帧到达的 elapsedRealtime，用于计算帧间隔 P50/P95；解码线程写、观测线程读。 */
+        @Volatile
+        var lastFrameAtMs = 0L
     }
 
     private data class PendingRemote(

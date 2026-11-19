@@ -5,6 +5,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import android.os.SystemClock
+import android.util.Log
 import androidx.compose.ui.viewinterop.AndroidView
 import com.fantaysea.clan.media.WebRtcManager
 import org.webrtc.RendererCommon
@@ -26,7 +28,23 @@ fun RemoteVideoSurface(
     val context = LocalContext.current
     val renderer = remember {
         SurfaceViewRenderer(context).apply {
-            init(manager.eglBaseContext, null)
+            init(manager.eglBaseContext, object : RendererCommon.RendererEvents {
+                override fun onFirstFrameRendered() {
+                    Log.i(TAG, "first frame rendered at=${SystemClock.elapsedRealtime()}ms")
+                }
+
+                override fun onFrameResolutionChanged(
+                    videoWidth: Int,
+                    videoHeight: Int,
+                    rotation: Int,
+                ) {
+                    Log.i(
+                        TAG,
+                        "resolution changed ${videoWidth}x${videoHeight} rotation=$rotation " +
+                            "at=${SystemClock.elapsedRealtime()}ms",
+                    )
+                }
+            })
             setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
             setEnableHardwareScaler(true)
             setMirror(false)
@@ -48,3 +66,5 @@ fun RemoteVideoSurface(
         }
     }
 }
+
+private const val TAG = "ClanRender"

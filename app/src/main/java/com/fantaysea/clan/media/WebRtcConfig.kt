@@ -27,19 +27,70 @@ data class IceServerSpec(
  */
 object WebRtcConfig {
 
-    /** 屏幕采集帧率。屏幕内容不需要高帧率，30fps 足够且省电。 */
+    /**
+     * 屏幕采集帧率。
+     *
+     * 实测（590x1280，局域网）：30fps 时接收端丢帧约 3%，45fps 时升到约 17.5%（编码耗时未变，
+     * 瓶颈在解码/合成侧），而换来的延迟收益仅约 10ms（帧间隔 P50 34.5ms → 29.5ms）。
+     * 弱解码端会因此出现卡顿感，故保持 30；若确认控制端性能富余，可单独提到 45 做 A/B。
+     */
     const val CAPTURE_FPS = 30
 
     /** 采集长边上限；720p 级别已能看清手机 UI，同时降低编码压力。 */
     const val MAX_CAPTURE_LONG_SIDE = 1280
 
-    /** 屏幕共享的码率上下限；控制端只收不发，因此只在发送侧生效。 */
+    /**
+     * 低延迟 profile 总开关。
+     *
+     * 开启后：恢复 CPU 过载自适应、发送端优先保帧率（降分辨率）、收紧码率上限。
+     * 出现画质异常或分辨率频繁跳变时，置为 false 即可整体回到改动前的行为，
+     * 无需逐个参数回滚。
+     */
+    const val LOW_LATENCY_PROFILE = true
+
+    /**
+     * 屏幕共享的码率上下限；控制端只收不发，因此只在发送侧生效。
+     *
+     * 低延迟目标下刻意压低上限：原值 1.5M/3M 在移动端软编或弱硬编设备上会把帧堆在编码队列里，
+     * 表现为“画面越来越滞后”。回退值为 START=1_500_000、MAX=3_000_000。
+     *
+     * 注意 [MAX_VIDEO_BITRATE_BPS] 只是码率分配器的上限，实际生效天花板是
+     * [SENDER_MAX_BITRATE_BPS]（直接下发到编码器），两者不必相等。
+     */
     const val MIN_VIDEO_BITRATE_BPS = 200_000
-    const val START_VIDEO_BITRATE_BPS = 1_500_000
-    const val MAX_VIDEO_BITRATE_BPS = 3_000_000
+    const val START_VIDEO_BITRATE_BPS = 1_200_000
+    const val MAX_VIDEO_BITRATE_BPS = 2_000_000
+
+    /**
+     * 发送端编码约束（通过 [org.webrtc.RtpSender.setParameters] 下发）。
+     *
+     * `maxFramerate` 与采集帧率对齐，避免编码器按更高帧率排队；`maxBitrate` 取起始码率，
+     * 把编码器的硬上限压在“够看清楚 UI”的水平，超出部分交给 WebRTC 降分辨率处理。
+     */
+    const val SENDER_MAX_BITRATE_BPS = 1_200_000
+
+    /** 与 [CAPTURE_FPS] 保持一致，否则编码器会把超出部分排队或丢弃。 */
+    const val SENDER_MAX_FRAMERATE = CAPTURE_FPS
+
+    /**
+     * 低延迟 field trials。
+     *
+     * 取值均已在本机 M150 二进制（`libjingle_peerconnection_so.so`）与 M150 源码
+     * `video/rtp_video_stream_receiver2.cc` 中核实，不是凭记忆填写：
+     *
+     * - `WebRTC-ForcePlayoutDelay`：源码里以 `ParseFieldTrial` 解析 `min_ms` / `max_ms`，
+     *   命中后**覆盖**每个包携带的 playout delay 限制，直接决定接收端抖动缓冲的目标延迟。
+     *   屏幕共享默认会申请较大的缓冲（实测局域网已达 45–50ms，弱网会涨到数百毫秒），
+     *   远程控制场景宁愿偶发卡顿也不要稳定滞后，故压到 0。
+     * - 若后续在丢包网络上出现频繁冻结，把 `max_ms` 调到 40–80 作为折中即可。
+     */
+    const val FIELD_TRIALS = "WebRTC-ForcePlayoutDelay/min_ms:0,max_ms:0/"
 
     /** PC 进入 DISCONNECTED 后等待恢复的时间，超过后结束媒体会话。 */
     const val RECONNECT_GRACE_MS = 15_000L
+
+    /** getStats 采样周期；延迟诊断用，不宜过小以免自身成为负载。 */
+    const val STATS_SAMPLE_INTERVAL_MS = 2_000L
 
     /**
      * 控制端远端画面健康判定。
