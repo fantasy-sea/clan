@@ -175,6 +175,68 @@ object WsEventMapper {
             )
         }
 
+        // ── 语音通话 ────────────────────────────────────────
+        "CALL_REQUEST" -> {
+            val sessionId = frame.sessionId?.takeIf { it.isNotBlank() } ?: return null
+            val callId = frame.callId() ?: return null
+            val payload = frame.payload ?: return null
+            val caller = payload["caller"]?.toDeviceSummaryOrNull() ?: return null
+            RemoteEvent.CallRequest(
+                callId = callId,
+                sessionId = sessionId,
+                caller = caller.toDevice(),
+                expiresAt = payload.string("expiresAt").toEpochMillisOrNull(),
+            )
+        }
+
+        "CALL_RINGING" -> {
+            val sessionId = frame.sessionId?.takeIf { it.isNotBlank() } ?: return null
+            val callId = frame.callId() ?: return null
+            RemoteEvent.CallRinging(
+                callId = callId,
+                sessionId = sessionId,
+                expiresAt = frame.payload?.string("expiresAt").toEpochMillisOrNull(),
+            )
+        }
+
+        "CALL_ACCEPT" -> {
+            val sessionId = frame.sessionId?.takeIf { it.isNotBlank() } ?: return null
+            val callId = frame.callId() ?: return null
+            RemoteEvent.CallAccepted(callId, sessionId)
+        }
+
+        "CALL_REJECT" -> {
+            val sessionId = frame.sessionId?.takeIf { it.isNotBlank() } ?: return null
+            val callId = frame.callId() ?: return null
+            RemoteEvent.CallRejected(callId, sessionId, frame.payload?.string("reason"))
+        }
+
+        "CALL_CANCEL" -> {
+            val sessionId = frame.sessionId?.takeIf { it.isNotBlank() } ?: return null
+            val callId = frame.callId() ?: return null
+            RemoteEvent.CallCancelled(callId, sessionId, frame.payload?.string("reason"))
+        }
+
+        "CALL_TIMEOUT" -> {
+            val sessionId = frame.sessionId?.takeIf { it.isNotBlank() } ?: return null
+            val callId = frame.callId() ?: return null
+            RemoteEvent.CallTimeout(callId, sessionId, frame.payload?.string("reason"))
+        }
+
+        "CALL_END" -> {
+            val sessionId = frame.sessionId?.takeIf { it.isNotBlank() } ?: return null
+            val callId = frame.callId() ?: return null
+            RemoteEvent.CallEnded(callId, sessionId, frame.payload?.string("reason"))
+        }
+
+        "CALL_MUTE" -> {
+            val sessionId = frame.sessionId?.takeIf { it.isNotBlank() } ?: return null
+            val callId = frame.callId() ?: return null
+            val payload = frame.payload ?: return null
+            val muted = payload.boolean("muted") ?: return null
+            RemoteEvent.CallMuteChanged(callId, sessionId, muted)
+        }
+
         "ERROR" -> {
             val payload = frame.payload ?: return null
             RemoteEvent.SessionError(
@@ -199,6 +261,13 @@ object WsEventMapper {
             online = online,
             lastSeenAt = payload.lastSeenAt.toEpochMillisOrNull(),
         )
+    }
+
+    /** CALL_* 的 callId 由服务端生成，放在 requestId；payload 同名字段作为兼容兜底。 */
+    private fun WsFrame.callId(): String? {
+        val fromFrame = requestId?.takeIf { it.isNotBlank() }
+        if (fromFrame != null) return fromFrame
+        return payload?.string("callId")?.takeIf { it.isNotBlank() }
     }
 
     private fun String?.toEpochMillisOrNull(): Long? =

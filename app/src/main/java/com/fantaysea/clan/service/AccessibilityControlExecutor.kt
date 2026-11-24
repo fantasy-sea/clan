@@ -61,6 +61,10 @@ object AccessibilityControlExecutor {
         service: ClanAccessibilityService,
         command: ControlCommand,
     ): ControlExecutionResult {
+        val activePkg = runCatching { service.rootInActiveWindow?.packageName?.toString() }.getOrNull()
+        if (!isCommandAllowedOnPackage(command, activePkg, service.packageName)) {
+            return ControlExecutionResult.Failure("被控端主界面仅支持本机操作，请使用底栏「主页」键进入桌面协助")
+        }
         val bounds = screenBounds(service)
         return when (command) {
             is ControlCommand.Tap -> {
@@ -169,4 +173,24 @@ object AccessibilityControlExecutor {
         val metrics = service.resources.displayMetrics
         return Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
     }
+}
+
+/**
+ * 校验指定指令在当前活跃窗口包名下是否允许执行。
+ *
+ * 安全沙箱规则：当活跃窗口属于本应用（[appPackage]）自身时，禁止远程注入触控手势（Tap / Swipe），
+ * 确保「发起语音通话」、「停止共享」等安全控制项只能由本机物理触摸触发；
+ * 全局导航操作（Home / Back / Recents）允许执行，以便控制端返回桌面进入第三方应用协助。
+ * 纯函数，便于单测直接覆盖。
+ */
+internal fun isCommandAllowedOnPackage(
+    command: ControlCommand,
+    activePackage: String?,
+    appPackage: String,
+): Boolean {
+    if (activePackage == null) return true
+    if (activePackage == appPackage) {
+        return command !is ControlCommand.Tap && command !is ControlCommand.Swipe
+    }
+    return true
 }

@@ -23,7 +23,7 @@ val configuredClanApiBaseUrl = providers.gradleProperty("CLAN_API_BASE_URL")
     .filter { it.isNotEmpty() }
     .map { if (it.endsWith('/')) it else "$it/" }
 val debugClanApiBaseUrl = configuredClanApiBaseUrl.orElse("http://192.168.110.2:8080/")
-val releaseClanApiBaseUrl = configuredClanApiBaseUrl.orElse("https://100.67.246.110:8080/")
+val releaseClanApiBaseUrl = configuredClanApiBaseUrl.orElse("http://121.41.87.116/")
 
 // WebRTC ICE 配置：STUN 只负责 NAT 反射地址发现；跨运营商/对称 NAT 必须配置独立 TURN，
 // 否则双方只有 host 候选，无法建立媒体连接（信令仍正常，最终触发服务端 120s 连接超时）。
@@ -93,6 +93,7 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
+    implementation(libs.androidx.lifecycle.process)
     implementation(libs.androidx.compose.material.icons.core)
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.androidx.navigation.compose)

@@ -179,6 +179,16 @@ object WebRtcConfig {
     const val CONTROLLER_ANSWER_TIMEOUT_MS = 90_000L
     const val CONTROLLED_OFFER_TIMEOUT_MS = 20_000L
 
+    /** 语音通话：来电超时与音频 SDP 重协商超时。 */
+    const val CALL_RING_TIMEOUT_MS = 60_000L
+    const val CALL_AUDIO_NEGOTIATION_TIMEOUT_MS = 20_000L
+
+    /**
+     * 协商超时的绝对上限：网络断连期间 [CALL_AUDIO_NEGOTIATION_TIMEOUT_MS] 暂停计时，
+     * 但总时长超过该值仍收敛，避免 UI 永久停在"正在建立语音"。
+     */
+    const val CALL_AUDIO_NEGOTIATION_HARD_CAP_MS = 60_000L
+
     /** 未进入会话前到达的信令缓存时间（与服务端 120s 连接截止对齐）与最多缓存的会话数。 */
     const val SIGNAL_TTL_MS = 120_000L
     const val SIGNAL_MAX_SESSIONS = 4

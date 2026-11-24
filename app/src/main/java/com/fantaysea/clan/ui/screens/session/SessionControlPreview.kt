@@ -17,6 +17,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import com.fantaysea.clan.data.model.ActiveCall
+import com.fantaysea.clan.data.model.CallPhase
 import com.fantaysea.clan.data.model.Device
 import com.fantaysea.clan.data.repository.RemoteEvent
 import com.fantaysea.clan.media.RemoteVideoSize
@@ -195,6 +197,50 @@ private fun ControlSessionFailedPreview() {
             peer = previewPeer,
             connected = true,
             mediaState = WebRtcState.Failed("ICE 连接超时，请检查两端网络后重新发起控制"),
+        )
+    )
+}
+
+private val previewCall = ActiveCall(
+    callId = "call_preview",
+    sessionId = "session_preview",
+    peer = previewPeer,
+    isInitiator = true,
+    phase = CallPhase.Active,
+)
+
+@Preview(name = "语音通话中（控件停靠顶部）", group = "通话", showSystemUi = true)
+@Composable
+private fun ControlSessionInCallPreview() {
+    PreviewFrame(
+        ControlSessionUiState(
+            peer = previewPeer,
+            connected = true,
+            mediaState = WebRtcState.Connected,
+            remoteVideoState = RemoteVideoState.Streaming,
+            remoteVideoSize = previewVideoSize,
+            permissionStatus = previewPermissions,
+            seconds = 346,
+            callSeconds = 84,
+            call = previewCall,
+        )
+    )
+}
+
+@Preview(name = "通话已静音（橙色语义）", group = "通话", showSystemUi = true)
+@Composable
+private fun ControlSessionCallMutedPreview() {
+    PreviewFrame(
+        ControlSessionUiState(
+            peer = previewPeer,
+            connected = true,
+            mediaState = WebRtcState.Connected,
+            remoteVideoState = RemoteVideoState.Streaming,
+            remoteVideoSize = previewVideoSize,
+            permissionStatus = previewPermissions,
+            seconds = 348,
+            callSeconds = 86,
+            call = previewCall.copy(localMuted = true),
         )
     )
 }

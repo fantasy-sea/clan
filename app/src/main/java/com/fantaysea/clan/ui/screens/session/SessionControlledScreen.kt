@@ -51,9 +51,15 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.fantaysea.clan.core.di.LocalCallManager
 import com.fantaysea.clan.core.di.LocalClanRepository
 import com.fantaysea.clan.core.di.LocalNavigator
 import com.fantaysea.clan.core.di.LocalScreenCaptureManager
+import com.fantaysea.clan.core.di.LocalSessionTerminationCoordinator
 import com.fantaysea.clan.core.di.LocalWebRtcManager
 import com.fantaysea.clan.data.model.ControlCommand
 import com.fantaysea.clan.data.model.Device
@@ -62,11 +68,15 @@ import com.fantaysea.clan.data.model.SessionRole
 import com.fantaysea.clan.data.model.SessionStatus
 import com.fantaysea.clan.data.repository.ClanRepository
 import com.fantaysea.clan.data.repository.RemoteEvent
+import com.fantaysea.clan.media.CallAudioState
 import com.fantaysea.clan.media.WebRtcStartResult
 import com.fantaysea.clan.media.WebRtcState
 import com.fantaysea.clan.service.AccessibilityControlExecutor
 import com.fantaysea.clan.service.ClanAccessibilityService
 import com.fantaysea.clan.service.ControlExecutionResult
+import com.fantaysea.clan.ui.components.CallRequestDialog
+import com.fantaysea.clan.ui.components.DockedCallStrip
+import com.fantaysea.clan.ui.components.rememberMicrophonePermission
 import com.fantaysea.clan.ui.icons.ClanIcons
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -89,6 +99,8 @@ fun SessionControlledScreen(peer: Device) {
     val repository = LocalClanRepository.current
     val screenCapture = LocalScreenCaptureManager.current
     val webRtc = LocalWebRtcManager.current
+    val callManager = LocalCallManager.current
+    val termination = LocalSessionTerminationCoordinator.current
     val active by repository.activeSession.collectAsState()
     val session = active?.takeIf { it.role == SessionRole.CONTROLLED && it.peer.id == peer.id }
     val sessionId = session?.info?.sessionId
@@ -96,11 +108,16 @@ fun SessionControlledScreen(peer: Device) {
     val captureState by screenCapture.state.collectAsState()
     val mediaState by webRtc.state.collectAsState()
     val accessibilityRunning by ClanAccessibilityService.running.collectAsState()
+    val call by callManager.callState.collectAsState()
+    val callAudio by callManager.audioState.collectAsState()
 
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var showCallConfirm by remember { mutableStateOf(false) }
     var showStopConfirm by remember { mutableStateOf(false) }
     var seconds by remember { mutableIntStateOf(0) }
+    var callSeconds by remember { mutableIntStateOf(0) }
     var lastCommand by remember { mutableStateOf<String?>(null) }
     var lastCommandStatus by remember { mutableStateOf<String?>(null) }
     var lastNotifiedFailure by remember(sessionId) { mutableStateOf<String?>(null) }
@@ -118,10 +135,7 @@ fun SessionControlledScreen(peer: Device) {
         } else {
             scope.launch {
                 snackbarHostState.showSnackbar("未授权屏幕捕获，会话已结束")
-                if (sessionId != null) {
-                    runCatching { repository.endSession(sessionId) }
-                    webRtc.stopFor(sessionId)
-                }
+                sessionId?.let { termination.end(it, "consent_denied") }
             }
         }
     }
@@ -218,7 +232,15 @@ fun SessionControlledScreen(peer: Device) {
                         }
                         // 被控端自己的视频发送也必须处于连通状态：画面没发出去时执行操作，
                         // 控制端看不到结果，不符合“看得见才允许操作”的前提。
-                        val result = if (webRtc.state.value is WebRtcState.Connected) {
+                        // 处于呼叫等待中（Ringing）禁止执行控制指令，防止控制端直接操作接听弹窗。
+                        // 被控端主界面在前台时，禁止远程触控手势（Tap/Swipe），防止绕过机主意愿直接点击「发起语音通话」或「停止共享」。
+                        val currentCall = callManager.callState.value
+                        val isForeground = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                        val result = if (currentCall != null && currentCall.isRinging) {
+                            ControlExecutionResult.Failure("等待接听通话中，暂不接受远程操作")
+                        } else if (isForeground && (event.command is ControlCommand.Tap || event.command is ControlCommand.Swipe)) {
+                            ControlExecutionResult.Failure("被控端主界面仅支持本机操作，请使用底栏「主页」键进入桌面协助")
+                        } else if (webRtc.state.value is WebRtcState.Connected) {
                             AccessibilityControlExecutor.execute(event.command)
                         } else {
                             ControlExecutionResult.Failure("画面未就绪，无法执行")
@@ -265,6 +287,32 @@ fun SessionControlledScreen(peer: Device) {
         }
     }
 
+    LaunchedEffect(Unit) {
+        callManager.messages.collect { message -> snackbarHostState.showSnackbar(message) }
+    }
+
+    val requestMicForStart = rememberMicrophonePermission(
+        onGranted = {
+            val sid = sessionId
+            if (sid != null && callManager.callState.value == null) {
+                scope.launch {
+                    runCatching { callManager.startCall(sid, peer) }
+                        .onFailure { snackbarHostState.showSnackbar(it.message ?: "发起通话失败") }
+                }
+            }
+        },
+        onDenied = { scope.launch { snackbarHostState.showSnackbar("需要麦克风权限才能通话") } },
+    )
+    val requestMicForAccept = rememberMicrophonePermission(
+        onGranted = { scope.launch { callManager.respond(accept = true) } },
+        onDenied = {
+            scope.launch {
+                callManager.respond(accept = false, reason = "MIC_PERMISSION_DENIED")
+                snackbarHostState.showSnackbar("需要麦克风权限才能接听")
+            }
+        },
+    )
+
     if (session == null) {
         SessionUnavailable(
             onBack = { navigator.back() },
@@ -285,6 +333,19 @@ fun SessionControlledScreen(peer: Device) {
         while (true) {
             delay(1000.milliseconds)
             seconds++
+        }
+    }
+
+    // 通话计时：仅在真正连通（Active）后开始累加，协商期间不跑秒，挂断后归零。
+    val callActive = call?.isActive == true
+    LaunchedEffect(callActive) {
+        if (!callActive) {
+            callSeconds = 0
+            return@LaunchedEffect
+        }
+        while (true) {
+            delay(1000.milliseconds)
+            callSeconds++
         }
     }
 
@@ -368,6 +429,35 @@ fun SessionControlledScreen(peer: Device) {
 
             Spacer(modifier = Modifier.weight(1f))
 
+            // 通话中：通话条停靠在内容列底部（停止共享上方），顶部红色「被控中」横幅保持无遮挡。
+            // 控制端镜像里看到的就是这条停靠在底部的通话条，与其顶部控件分区明确、不再重叠。
+            val currentCall = call
+            if (currentCall != null && currentCall.inCall) {
+                DockedCallStrip(
+                    call = currentCall,
+                    audioState = callAudio,
+                    elapsedSeconds = callSeconds,
+                    onToggleMute = { scope.launch { callManager.toggleMute() } },
+                    onHangUp = { scope.launch { callManager.hangUp() } },
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
+            if (session.info.status == SessionStatus.CONNECTED &&
+                mediaState is WebRtcState.Connected && call == null
+            ) {
+                Button(
+                    onClick = { showCallConfirm = true },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp),
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Text("发起语音通话", style = MaterialTheme.typography.titleMedium)
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
             Button(
                 onClick = { showStopConfirm = true },
                 modifier = Modifier
@@ -385,21 +475,49 @@ fun SessionControlledScreen(peer: Device) {
             hostState = snackbarHostState,
             modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 100.dp),
         )
+        // 顶部不再叠加通话浮层，红色「被控中」横幅始终无遮挡；
+        // 通话控件已停靠到内容列底部（见 DockedCallStrip）。
+    }
+
+    val ringingCall = call
+    if (ringingCall != null && ringingCall.isRinging) {
+        CallRequestDialog(
+            call = ringingCall,
+            onAcceptWithPermission = requestMicForAccept,
+            onReject = { scope.launch { callManager.respond(accept = false) } },
+            onCancel = { scope.launch { callManager.hangUp() } },
+        )
+    }
+
+    if (showCallConfirm) {
+        AlertDialog(
+            onDismissRequest = { showCallConfirm = false },
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            title = { Text("发起语音通话") },
+            text = { Text("确定向「${peer.deviceName}」发起语音通话吗？") },
+            confirmButton = {
+                Button(onClick = {
+                    showCallConfirm = false
+                    requestMicForStart()
+                }) { Text("呼叫") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCallConfirm = false }) { Text("取消") }
+            },
+        )
     }
 
     if (showStopConfirm) {
         AlertDialog(
             onDismissRequest = { showStopConfirm = false },
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             title = { Text("停止共享") },
             text = { Text("确定停止共享屏幕并结束本次远程控制吗？") },
             confirmButton = {
                 TextButton(onClick = {
                     showStopConfirm = false
                     scope.launch {
-                        sessionId?.let { sid ->
-                            runCatching { repository.endSession(sid) }
-                            webRtc.stopFor(sid)
-                        }
+                        sessionId?.let { sid -> termination.end(sid, "controlled_user") }
                         navigator.back()
                     }
                 }) { Text("停止", color = MaterialTheme.colorScheme.error) }
@@ -428,10 +546,7 @@ fun SessionControlledScreen(peer: Device) {
                     consentDialogVisible = false
                     consentAttempted = true
                     scope.launch {
-                        sessionId?.let { sid ->
-                            runCatching { repository.endSession(sid) }
-                            webRtc.stopFor(sid)
-                        }
+                        sessionId?.let { sid -> termination.end(sid, "consent_cancelled") }
                         navigator.back()
                     }
                 }) { Text("结束会话", color = MaterialTheme.colorScheme.error) }

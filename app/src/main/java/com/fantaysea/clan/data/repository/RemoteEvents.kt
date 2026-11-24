@@ -143,6 +143,58 @@ sealed interface RemoteEvent {
         val candidate: IceCandidate,
     ) : Signal
 
+    // ── 语音通话 ─────────────────────────────────────────────
+
+    /** 对端发起通话；callId 放在帧的 requestId 上。 */
+    data class CallRequest(
+        val callId: String,
+        val sessionId: String,
+        val caller: Device,
+        val expiresAt: Long? = null,
+    ) : RemoteEvent
+
+    /** 主叫方收到服务端分配的 callId，用于取消/结束/静音请求。 */
+    data class CallRinging(
+        val callId: String,
+        val sessionId: String,
+        val expiresAt: Long? = null,
+    ) : RemoteEvent
+
+    data class CallAccepted(
+        val callId: String,
+        val sessionId: String,
+    ) : RemoteEvent
+
+    data class CallRejected(
+        val callId: String,
+        val sessionId: String,
+        val reason: String? = null,
+    ) : RemoteEvent
+
+    data class CallCancelled(
+        val callId: String,
+        val sessionId: String,
+        val reason: String? = null,
+    ) : RemoteEvent
+
+    data class CallTimeout(
+        val callId: String,
+        val sessionId: String,
+        val reason: String? = null,
+    ) : RemoteEvent
+
+    data class CallEnded(
+        val callId: String,
+        val sessionId: String,
+        val reason: String? = null,
+    ) : RemoteEvent
+
+    data class CallMuteChanged(
+        val callId: String,
+        val sessionId: String,
+        val muted: Boolean,
+    ) : RemoteEvent
+
     /** 服务端 ERROR 帧：控制/信令被拒绝或限流时由 UI 提示。 */
     data class SessionError(
         val requestId: String? = null,

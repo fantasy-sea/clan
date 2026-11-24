@@ -332,6 +332,64 @@ class WsEventMapperTest {
         assertEquals(0, ice.candidate.sdpMLineIndex)
     }
 
+    @Test
+    fun `call frames map with request id as call id`() {
+        val incoming = WsEventMapper.map(
+            frame(
+                type = "CALL_REQUEST",
+                requestId = "call_1",
+                sessionId = "session_1",
+                payload = buildJsonObject {
+                    put("expiresAt", "2026-01-01T00:01:00Z")
+                    putJsonObject("caller") {
+                        put("deviceId", "dev_peer")
+                        put("deviceName", "妈妈的手机")
+                        put("platform", "ANDROID")
+                    }
+                },
+            ),
+        ) as RemoteEvent.CallRequest
+        assertEquals("call_1", incoming.callId)
+        assertEquals("dev_peer", incoming.caller.id)
+        assertTrue(incoming.expiresAt != null)
+
+        val accepted = WsEventMapper.map(
+            frame("CALL_ACCEPT", "call_1", buildJsonObject { put("callId", "call_1") }, "session_1"),
+        ) as RemoteEvent.CallAccepted
+        assertEquals("call_1", accepted.callId)
+
+        val muted = WsEventMapper.map(
+            frame(
+                type = "CALL_MUTE",
+                requestId = "call_1",
+                sessionId = "session_1",
+                payload = buildJsonObject { put("muted", true) },
+            ),
+        ) as RemoteEvent.CallMuteChanged
+        assertTrue(muted.muted)
+    }
+
+    @Test
+    fun `unsupported message error preserves correlation ids for call error handling`() {
+        val error = WsEventMapper.map(
+            frame(
+                type = "ERROR",
+                requestId = "call_temp_1",
+                sessionId = "session_1",
+                payload = buildJsonObject {
+                    put("code", "UNSUPPORTED_MESSAGE")
+                    put("message", "Unsupported message type")
+                },
+            ),
+        ) as RemoteEvent.SessionError
+
+        assertEquals("UNSUPPORTED_MESSAGE", error.code)
+        assertEquals("Unsupported message type", error.message)
+        // 关联 ID 必须原样保留：CallManager.resolveCallError 依赖它们判定 ERROR 是否属于当前通话。
+        assertEquals("call_temp_1", error.requestId)
+        assertEquals("session_1", error.sessionId)
+    }
+
     private fun frame(
         type: String,
         requestId: String? = null,

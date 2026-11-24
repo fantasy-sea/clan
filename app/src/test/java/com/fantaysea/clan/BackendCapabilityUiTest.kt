@@ -1,7 +1,9 @@
 package com.fantaysea.clan
 
 import androidx.lifecycle.viewModelScope
+import com.fantaysea.clan.data.model.ActiveCall
 import com.fantaysea.clan.data.model.ActiveSession
+import com.fantaysea.clan.data.model.CallPhase
 import com.fantaysea.clan.data.model.ControlCommand
 import com.fantaysea.clan.data.model.Device
 import com.fantaysea.clan.data.model.IceCandidate
@@ -487,6 +489,8 @@ class BackendCapabilityUiTest {
         override val activeSession: StateFlow<ActiveSession?> = activeSessionFlow
         private val localPermissionsFlow = MutableStateFlow(LocalPermissions())
         override val localPermissions: StateFlow<LocalPermissions> = localPermissionsFlow
+        private val activeCallFlow = MutableStateFlow<ActiveCall?>(null)
+        override val activeCall: StateFlow<ActiveCall?> = activeCallFlow
         var fetchCount = 0
         var pairingCodeCount = 0
         var cancelCount = 0
@@ -545,6 +549,22 @@ class BackendCapabilityUiTest {
         override suspend fun sendWebRtcOffer(sessionId: String, requestId: String, sdp: String) = Unit
         override suspend fun sendWebRtcAnswer(sessionId: String, requestId: String, sdp: String) = Unit
         override suspend fun sendIceCandidate(sessionId: String, requestId: String, candidate: IceCandidate) = Unit
+
+        override suspend fun startCall(sessionId: String, peer: Device): String = "call_test"
+        override suspend fun respondCall(
+            sessionId: String,
+            callId: String,
+            accept: Boolean,
+            reason: String?,
+        ) = Unit
+        override suspend fun endCall(sessionId: String, callId: String) = Unit
+        override suspend fun cancelCall(sessionId: String, callId: String) = Unit
+        override suspend fun setCallMuted(sessionId: String, callId: String, muted: Boolean) = Unit
+        override fun markCallActive(callId: String) = Unit
+        override fun setCallLocalMuted(callId: String, muted: Boolean) = Unit
+        override fun clearActiveCall(callId: String?) {
+            activeCallFlow.value = null
+        }
 
         override fun updateLocalPermissions(screenCapture: Boolean, accessibility: Boolean) {
             localPermissionsFlow.value = LocalPermissions(screenCapture, accessibility)

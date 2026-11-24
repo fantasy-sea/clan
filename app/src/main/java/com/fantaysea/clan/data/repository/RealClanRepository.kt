@@ -1,9 +1,13 @@
 package com.fantaysea.clan.data.repository
 
+import android.util.Log
 import com.fantaysea.clan.data.DeviceCredentialStore
 import com.fantaysea.clan.data.DeviceCredentials
 import com.fantaysea.clan.data.DeviceIdentifiers
+import com.fantaysea.clan.data.PendingSessionStore
+import com.fantaysea.clan.data.model.ActiveCall
 import com.fantaysea.clan.data.model.ActiveSession
+import com.fantaysea.clan.data.model.CallPhase
 import com.fantaysea.clan.data.model.ControlCommand
 import com.fantaysea.clan.data.model.Device
 import com.fantaysea.clan.data.model.IceCandidate
@@ -30,6 +34,7 @@ import com.fantaysea.clan.data.ws.WebSocketClient
 import java.time.Instant
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,6 +53,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import retrofit2.Response
 import retrofit2.Retrofit
@@ -60,8 +67,10 @@ class RealClanRepository(
     private val realtime: WebSocketClient = OkHttpWebSocketClient(),
     private val realtimeUrl: String? = null,
     private val json: Json = defaultJson,
+    private val pendingSessions: PendingSessionStore = PendingSessionStore.noOp(),
 ) : ClanRepository {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val draining = AtomicBoolean(false)
     //开发阶段 静态声明用于告知前端目前服务端支持了哪些功能
     override val capabilities: Set<BackendCapability> = setOf(
         BackendCapability.DEVICE_IDENTITY,
@@ -77,6 +86,21 @@ class RealClanRepository(
 
     private val mutableActiveSession = MutableStateFlow<ActiveSession?>(null)
     override val activeSession: StateFlow<ActiveSession?> = mutableActiveSession.asStateFlow()
+
+    /**
+     * 唯一写入 activeSession 的入口：会话建立即同步落盘到待结束队列（写前日志）。
+     * value == null 时不删除 pending —— 删除只由"服务端确认终态"触发，避免
+     * endSession 网络失败时丢失补发记录。
+     */
+    private fun setActiveSession(value: ActiveSession?) {
+        mutableActiveSession.value = value
+        if (value != null) {
+            pendingSessions.add(value.info.sessionId, value.role)
+        }
+    }
+    private val mutableActiveCall = MutableStateFlow<ActiveCall?>(null)
+    override val activeCall: StateFlow<ActiveCall?> = mutableActiveCall.asStateFlow()
+    override val realtimeConnectionState: StateFlow<WsState> = realtime.state
     private val mutableLocalPermissions = MutableStateFlow(LocalPermissions())
     override val localPermissions: StateFlow<LocalPermissions> = mutableLocalPermissions.asStateFlow()
 
@@ -84,15 +108,37 @@ class RealClanRepository(
     private val pendingControlRequests = ConcurrentHashMap<String, Device>()
     private val requestSequence = AtomicLong()
 
+    /** 服务端在 AUTH_SUCCESS 中声明支持 SIGNAL_ACK；旧版服务端不发此帧。 */
+    @Volatile
+    private var signalAckSupported = false
+
     init {
         scope.launch {
             realtime.incoming.collect { frame ->
+                if (frame.type == "AUTH_SUCCESS") {
+                    signalAckSupported = frame.payload?.get("signalAck")?.jsonPrimitive?.booleanOrNull == true
+                }
                 val event = WsEventMapper.map(frame) ?: return@collect
+                ackSignalIfNeeded(event)
                 // 状态同步失败不能中断事件流；可见状态仍可由 REST 对账兜底。
                 runCatching { applySessionEvent(event) }
                 mutableEvents.emit(event)
             }
         }
+    }
+
+    /** 收到 SDP/ICE 后确认服务端缓存项；失败不影响媒体处理。 */
+    private fun ackSignalIfNeeded(event: RemoteEvent) {
+        if (!signalAckSupported) return
+        val (sessionId, requestId) = when (event) {
+            is RemoteEvent.WebRtcOffer -> event.sessionId to event.requestId
+            is RemoteEvent.WebRtcAnswer -> event.sessionId to event.requestId
+            is RemoteEvent.IceCandidateEvent -> event.sessionId to event.requestId
+            else -> return
+        }
+        if (requestId.isNullOrBlank()) return
+        runCatching { sendRealtime(WsProtocol.signalAckMessage(sessionId, requestId)) }
+            .onFailure { Log.w(TAG, "send SIGNAL_ACK failed: ${it.message}") }
     }
 
     /**
@@ -415,7 +461,7 @@ class RealClanRepository(
             throw sessionError(error)
         }
         val info = response.toSessionInfo()
-        mutableActiveSession.value = ActiveSession(info, device, SessionRole.CONTROLLER)
+        setActiveSession(ActiveSession(info, device, SessionRole.CONTROLLER))
         return info
     }
 
@@ -434,13 +480,15 @@ class RealClanRepository(
             val peer = pendingControlRequests.remove(sessionId)
                 ?: runCatching { findDevice(info.controllerDeviceId) }.getOrNull()
             if (peer != null) {
-                mutableActiveSession.value = ActiveSession(info, peer, SessionRole.CONTROLLED)
+                setActiveSession(ActiveSession(info, peer, SessionRole.CONTROLLED))
             }
         } else {
             pendingControlRequests.remove(sessionId)
             if (mutableActiveSession.value?.info?.sessionId == sessionId) {
-                mutableActiveSession.value = null
+                setActiveSession(null)
             }
+            // 被控端拒绝会话：服务端已确认非活动态，删除待结束记录。
+            pendingSessions.remove(sessionId)
         }
         return info
     }
@@ -448,14 +496,18 @@ class RealClanRepository(
     override suspend fun endSession(sessionId: String) {
         try {
             safeApiCall { api.endSession(authorization(), sessionId) }.requireSuccess()
+            // 服务端已确认结束：删除待结束记录。网络错误不进这里，pending 保留待补发。
+            pendingSessions.remove(sessionId)
         } catch (error: ClanApiException) {
             // 已结束/已过期按幂等成功处理；无权限和网络错误继续抛给 UI。
             if (error.businessCode != SESSION_NOT_FOUND && error.businessCode != SESSION_INVALID_STATE) throw error
+            pendingSessions.remove(sessionId)
         } finally {
             pendingControlRequests.remove(sessionId)
             if (mutableActiveSession.value?.info?.sessionId == sessionId) {
-                mutableActiveSession.value = null
+                setActiveSession(null)
             }
+            clearCallIfSession(sessionId)
         }
     }
 
@@ -498,6 +550,70 @@ class RealClanRepository(
         sendRealtime(WsProtocol.iceCandidateMessage(sessionId, requestId, candidate))
     }
 
+    override suspend fun startCall(sessionId: String, peer: Device): String {
+        val requestId = nextRequestId("call")
+        sendRealtime(WsProtocol.callRequestMessage(sessionId, requestId))
+        // 服务端回推 CALL_ACCEPT 时会用真正的 callId 替换这个临时 ID。
+        mutableActiveCall.value = ActiveCall(
+            callId = requestId,
+            sessionId = sessionId,
+            peer = peer,
+            isInitiator = true,
+            phase = CallPhase.Requesting,
+        )
+        return requestId
+    }
+
+    override suspend fun respondCall(sessionId: String, callId: String, accept: Boolean, reason: String?) {
+        val frame = if (accept) {
+            WsProtocol.callAcceptMessage(sessionId, callId)
+        } else {
+            WsProtocol.callRejectMessage(sessionId, callId, reason)
+        }
+        sendRealtime(frame)
+        val current = mutableActiveCall.value
+        if (current?.callId != callId) return
+        if (accept) {
+            mutableActiveCall.value = current.copy(phase = CallPhase.Negotiating)
+        } else {
+            mutableActiveCall.value = null
+        }
+    }
+
+    override suspend fun endCall(sessionId: String, callId: String) {
+        sendRealtime(WsProtocol.callEndMessage(sessionId, callId))
+        clearActiveCall(callId)
+    }
+
+    override suspend fun cancelCall(sessionId: String, callId: String) {
+        sendRealtime(WsProtocol.callCancelMessage(sessionId, callId))
+        clearActiveCall(callId)
+    }
+
+    override suspend fun setCallMuted(sessionId: String, callId: String, muted: Boolean) {
+        sendRealtime(WsProtocol.callMuteMessage(sessionId, callId, muted))
+        setCallLocalMuted(callId, muted)
+    }
+
+    override fun markCallActive(callId: String) {
+        val current = mutableActiveCall.value
+        if (current?.callId == callId && current.phase == CallPhase.Negotiating) {
+            mutableActiveCall.value = current.copy(phase = CallPhase.Active)
+        }
+    }
+
+    override fun setCallLocalMuted(callId: String, muted: Boolean) {
+        val current = mutableActiveCall.value
+        if (current?.callId == callId) {
+            mutableActiveCall.value = current.copy(localMuted = muted)
+        }
+    }
+
+    override fun clearActiveCall(callId: String?) {
+        val current = mutableActiveCall.value ?: return
+        if (callId == null || current.callId == callId) mutableActiveCall.value = null
+    }
+
     override fun updateLocalPermissions(screenCapture: Boolean, accessibility: Boolean) {
         mutableLocalPermissions.value = LocalPermissions(screenCapture, accessibility)
     }
@@ -519,10 +635,12 @@ class RealClanRepository(
             is RemoteEvent.SessionStarted -> {
                 val current = mutableActiveSession.value
                 if (current != null && current.info.sessionId == event.sessionId) {
-                    mutableActiveSession.value = current.copy(
-                        info = current.info.copy(
-                            status = SessionStatus.CONNECTING,
-                            connectExpiresAt = event.connectExpiresAt ?: current.info.connectExpiresAt,
+                    setActiveSession(
+                        current.copy(
+                            info = current.info.copy(
+                                status = SessionStatus.CONNECTING,
+                                connectExpiresAt = event.connectExpiresAt ?: current.info.connectExpiresAt,
+                            ),
                         ),
                     )
                 } else {
@@ -533,10 +651,12 @@ class RealClanRepository(
             is RemoteEvent.SessionConnected -> {
                 val current = mutableActiveSession.value
                 if (current != null && current.info.sessionId == event.sessionId) {
-                    mutableActiveSession.value = current.copy(
-                        info = current.info.copy(
-                            status = SessionStatus.CONNECTED,
-                            connectedAt = event.connectedAt ?: current.info.connectedAt,
+                    setActiveSession(
+                        current.copy(
+                            info = current.info.copy(
+                                status = SessionStatus.CONNECTED,
+                                connectedAt = event.connectedAt ?: current.info.connectedAt,
+                            ),
                         ),
                     )
                 } else {
@@ -547,16 +667,67 @@ class RealClanRepository(
             is RemoteEvent.SessionEnded -> {
                 pendingControlRequests.remove(event.sessionId)
                 if (mutableActiveSession.value?.info?.sessionId == event.sessionId) {
-                    mutableActiveSession.value = null
+                    setActiveSession(null)
+                }
+                // 服务端推送会话结束：确认终态，删除待结束记录。
+                pendingSessions.remove(event.sessionId)
+                clearCallIfSession(event.sessionId)
+            }
+
+            is RemoteEvent.CallRequest -> {
+                if (mutableActiveCall.value != null) return
+                mutableActiveCall.value = ActiveCall(
+                    callId = event.callId,
+                    sessionId = event.sessionId,
+                    peer = event.caller,
+                    isInitiator = false,
+                    phase = CallPhase.Ringing,
+                    expiresAt = event.expiresAt,
+                )
+            }
+
+            is RemoteEvent.CallRinging -> {
+                val current = mutableActiveCall.value
+                if (current?.sessionId == event.sessionId && current.isInitiator &&
+                    current.phase == CallPhase.Requesting
+                ) {
+                    mutableActiveCall.value = current.copy(
+                        callId = event.callId,
+                        expiresAt = event.expiresAt ?: current.expiresAt,
+                    )
                 }
             }
+
+            is RemoteEvent.CallAccepted -> {
+                val current = mutableActiveCall.value ?: return
+                if (current.sessionId != event.sessionId) return
+                if (current.isInitiator && current.phase == CallPhase.Requesting) {
+                    // 发起时还不知道服务端分配的 callId，收到接听事件后替换临时 ID。
+                    mutableActiveCall.value = current.copy(callId = event.callId, phase = CallPhase.Negotiating)
+                } else if (current.callId == event.callId) {
+                    mutableActiveCall.value = current.copy(phase = CallPhase.Negotiating)
+                }
+            }
+
+            is RemoteEvent.CallMuteChanged -> {
+                val current = mutableActiveCall.value
+                if (current?.callId == event.callId) {
+                    mutableActiveCall.value = current.copy(remoteMuted = event.muted)
+                }
+            }
+
+            is RemoteEvent.CallRejected -> finishRemoteCall(event.callId)
+            is RemoteEvent.CallCancelled -> finishRemoteCall(event.callId)
+            is RemoteEvent.CallTimeout -> finishRemoteCall(event.callId)
+            is RemoteEvent.CallEnded -> finishRemoteCall(event.callId)
 
             is RemoteEvent.ControlResult -> {
                 if (event.result != RemoteEvent.SessionRequestResult.ACCEPTED) {
                     pendingControlRequests.remove(event.sessionId)
                     if (mutableActiveSession.value?.info?.sessionId == event.sessionId) {
-                        mutableActiveSession.value = null
+                        setActiveSession(null)
                     }
+                    pendingSessions.remove(event.sessionId)
                 }
             }
 
@@ -564,20 +735,74 @@ class RealClanRepository(
         }
     }
 
+    private fun clearCallIfSession(sessionId: String) {
+        if (mutableActiveCall.value?.sessionId == sessionId) mutableActiveCall.value = null
+    }
+
+    private fun finishRemoteCall(callId: String) {
+        if (mutableActiveCall.value?.callId == callId) mutableActiveCall.value = null
+    }
+
     /**
-     * 重连后主动对账当前会话：断线期间可能已经 CONNECTED / ENDED / FAILED，
-     * 服务端不重放事件，只能按 sessionId 重新查询。
+     * 重连后主动对账：断线期间可能已 CONNECTED / ENDED / FAILED，服务端不重放事件，
+     * 只能按 sessionId 重新查询。冷启动时 activeSession 为 null 也要扫描待结束队列，
+     * 补发上次进程遗留的 endSession。
      */
     private suspend fun reconcileActiveSession() {
-        val current = mutableActiveSession.value ?: return
-        val response = runCatching {
-            safeApiCall { api.getSession(authorization(), current.info.sessionId) }.requireData()
-        }.getOrNull() ?: return
-        val info = response.toSessionInfo()
-        if (info.status.isActive) {
-            mutableActiveSession.value = current.copy(info = info)
-        } else {
-            mutableActiveSession.value = null
+        val current = mutableActiveSession.value
+        if (current != null) {
+            val response = runCatching {
+                safeApiCall { api.getSession(authorization(), current.info.sessionId) }.requireData()
+            }.getOrNull()
+            if (response != null) {
+                val info = response.toSessionInfo()
+                if (info.status.isActive) {
+                    setActiveSession(current.copy(info = info))
+                } else {
+                    setActiveSession(null)
+                    pendingSessions.remove(info.sessionId)
+                    clearCallIfSession(info.sessionId)
+                }
+            }
+        }
+        // 无论有无活动会话都补发待结束队列（覆盖冷启动 activeSession==null 的盲区）。
+        drainPendingEnds()
+    }
+
+    /**
+     * 扫描待结束会话：跳过本进程仍合法进行中的会话，按服务端状态决定"删除记录"或
+     * "补发 endSession"。失败递增重试次数；超过年龄/次数上限丢弃，依赖服务端超时兜底。
+     */
+    override suspend fun drainPendingEnds() {
+        if (!draining.compareAndSet(false, true)) return
+        try {
+            val liveId = mutableActiveSession.value?.info?.sessionId
+            val now = System.currentTimeMillis()
+            pendingSessions.all()
+                .filter { it.sessionId != liveId }
+                .forEach { item ->
+                    if (item.attempts >= MAX_END_ATTEMPTS ||
+                        now - item.enqueuedAtMs > MAX_PENDING_AGE_MS
+                    ) {
+                        pendingSessions.remove(item.sessionId)
+                        return@forEach
+                    }
+                    runCatching {
+                        val response = safeApiCall {
+                            api.getSession(authorization(), item.sessionId)
+                        }.requireData()
+                        if (!response.toSessionInfo().status.isActive) {
+                            pendingSessions.remove(item.sessionId)
+                        } else {
+                            endSession(item.sessionId)
+                        }
+                    }.onFailure {
+                        pendingSessions.bumpAttempt(item.sessionId)
+                        Log.w(TAG, "drain pending end failed session=${item.sessionId}: ${it.message}")
+                    }
+                }
+        } finally {
+            draining.set(false)
         }
     }
 
@@ -605,7 +830,7 @@ class RealClanRepository(
         val peer = runCatching { findDevice(peerId) }.getOrNull() ?: return
         val role = if (info.controllerDeviceId == selfId) SessionRole.CONTROLLER else SessionRole.CONTROLLED
         if (mutableActiveSession.value == null) {
-            mutableActiveSession.value = ActiveSession(info, peer, role)
+            setActiveSession(ActiveSession(info, peer, role))
         }
     }
 
@@ -743,6 +968,12 @@ class RealClanRepository(
     }
 
     companion object {
+        private const val TAG = "ClanRepository"
+
+        /** 待结束队列：超过 24 小时或重试 5 次后丢弃，依赖服务端超时兜底。 */
+        private const val MAX_PENDING_AGE_MS = 24L * 60 * 60 * 1000
+        private const val MAX_END_ATTEMPTS = 5
+
         private const val SUCCESS = 0
         private const val INTERNAL_ERROR = 50001
         private const val INVALID_DEVICE_TOKEN = 40002
@@ -777,6 +1008,7 @@ class RealClanRepository(
             baseUrl: String,
             credentialStore: DeviceCredentialStore,
             realtime: WebSocketClient = OkHttpWebSocketClient(),
+            pendingSessions: PendingSessionStore = PendingSessionStore.noOp(),
         ): RealClanRepository {
             val retrofit = Retrofit.Builder()
                 .baseUrl(baseUrl)
@@ -787,6 +1019,7 @@ class RealClanRepository(
                 credentialStore = credentialStore,
                 realtime = realtime,
                 realtimeUrl = WsProtocol.toWebSocketUrl(baseUrl),
+                pendingSessions = pendingSessions,
             )
         }
     }

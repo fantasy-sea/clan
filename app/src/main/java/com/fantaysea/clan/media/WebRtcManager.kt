@@ -13,12 +13,14 @@ import com.fantaysea.clan.data.model.IceCandidate as RemoteIceCandidate
 import com.fantaysea.clan.data.model.SessionRole
 import com.fantaysea.clan.data.repository.ClanRepository
 import com.fantaysea.clan.data.repository.RemoteEvent
+import com.fantaysea.clan.service.ControlSessionService
 import com.fantaysea.clan.service.ScreenCaptureService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,6 +32,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.webrtc.AudioSource
+import org.webrtc.AudioTrack
 import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
@@ -71,6 +77,13 @@ sealed interface WebRtcState {
     data object Reconnecting : WebRtcState
 
     data class Failed(val reason: String) : WebRtcState
+}
+
+/** 语音通话的媒体层状态；与视频链路 [WebRtcState] 独立。 */
+sealed interface CallAudioState {
+    data object Idle : CallAudioState
+    data object Negotiating : CallAudioState
+    data class Active(val localMuted: Boolean = false, val remoteMuted: Boolean = false) : CallAudioState
 }
 
 /** 远端视频帧尺寸，供控制端计算等比显示区域。 */
@@ -141,6 +154,9 @@ class WebRtcManager(
      */
     val remoteVideoState: StateFlow<RemoteVideoState> = _remoteVideoState.asStateFlow()
 
+    private val _callAudioState = MutableStateFlow<CallAudioState>(CallAudioState.Idle)
+    val callAudioState: StateFlow<CallAudioState> = _callAudioState.asStateFlow()
+
     /** 只在主线程访问；[disposePeer] 会通过 volatile 读取后移除 sink。 */
     @Volatile
     private var renderer: SurfaceViewRenderer? = null
@@ -188,6 +204,13 @@ class WebRtcManager(
         _remoteVideoSize.value = null
         remoteVideoHealth.reset()
         _remoteVideoState.value = RemoteVideoState.WaitingFirstFrame
+        // 建立连接即启动控制端前台服务：App 后台仍保持通话与控制。
+        try {
+            requestControlFgs(sessionId)
+        } catch (error: Exception) {
+            Log.e(TAG, "start control foreground service failed", error)
+            failSession(session, "无法启动远程控制服务")
+        }
         webRtcExecutor.execute { beginController(session) }
         return WebRtcStartResult.STARTED
     }
@@ -261,6 +284,77 @@ class WebRtcManager(
         webRtcExecutor.execute { failSession(session, reason) }
     }
 
+    // ── 控制端保活前台服务 ───────────────────────────────────
+
+    /**
+     * ControlSessionService 进入前台后回调。返回 false 表示会话已结束/被替换，
+     * 服务应 stopSelf，避免遗留无主的前台通知。
+     */
+    internal fun onControlServiceStarted(sessionId: String): Boolean = synchronized(sessionLock) {
+        currentSession?.let {
+            it.sessionId == sessionId && it.role == SessionRole.CONTROLLER && !it.closing
+        } ?: false
+    }
+
+    /** 控制服务启动失败或被系统回收；主动 stop 时 currentSession 已清空，不会重复处理。 */
+    internal fun onControlServiceDestroyed(sessionId: String, reason: String) {
+        val session = synchronized(sessionLock) {
+            currentSession?.takeIf {
+                it.sessionId == sessionId && it.role == SessionRole.CONTROLLER && !it.closing
+            }
+        } ?: return
+        webRtcExecutor.execute { failSession(session, reason) }
+    }
+
+    /** 建立连接时启动控制端前台服务（从前台 UI 触发，符合 Android 14+ 限制）。 */
+    private fun requestControlFgs(sessionId: String) {
+        ControlSessionService.start(appContext, sessionId)
+    }
+
+    /**
+     * 向当前会话所在的前台服务请求切换麦克风类型：控制端切 ControlSessionService，
+     * 被控端切 ScreenCaptureService。返回的 Deferred 由服务在切换成功/失败时完成；
+     * 后台启动限制等同步异常也在此转成 false，调用方必须处理失败。
+     */
+    private fun requestCallAudioForegroundType(
+        session: MediaSession,
+        microphone: Boolean,
+    ): CompletableDeferred<Boolean> = try {
+        when (session.role) {
+            SessionRole.CONTROLLER ->
+                ControlSessionService.setCallAudioActive(appContext, session.sessionId, microphone)
+            SessionRole.CONTROLLED ->
+                ScreenCaptureService.setCallAudioActive(appContext, session.sessionId, microphone)
+        }
+    } catch (error: Exception) {
+        Log.w(TAG, "update foreground audio type failed session=${session.sessionId}", error)
+        CompletableDeferred<Boolean>().apply { complete(false) }
+    }
+
+    /** 接听路径使用：有界等待服务确认，避免 fire-and-forget 在切后台后静默失败。 */
+    private suspend fun updateCallAudioForegroundType(sessionId: String, microphone: Boolean): Boolean {
+        val session = synchronized(sessionLock) {
+            currentSession?.takeIf { it.sessionId == sessionId && !it.closing }
+        } ?: return false
+        val ok = withTimeoutOrNull(FGS_SWITCH_TIMEOUT_MS) {
+            requestCallAudioForegroundType(session, microphone).await()
+        } ?: false
+        if (!isCurrent(session)) return false
+        Log.i(TAG, "foreground audio type result session=$sessionId mic=$microphone ok=$ok")
+        return ok
+    }
+
+    /**
+     * 回前台 / 重连后的补偿：若通话仍在进行，重新确认麦克风前台类型。
+     * 不阻塞调用方；成功与否只记日志，不重复改变通话状态。
+     */
+    fun ensureCallAudioForegroundType() {
+        val session = synchronized(sessionLock) { currentSession?.takeIf { !it.closing } } ?: return
+        if (_callAudioState.value == CallAudioState.Idle) return
+        requestCallAudioForegroundType(session, microphone = true)
+            .invokeOnCompletion { Log.i(TAG, "foreground audio type rechecked session=${session.sessionId}") }
+    }
+
     /**
      * 控制端绑定渲染器；可早于 PeerConnection 创建，远端视频轨到达时会自动 addSink。
      *
@@ -317,6 +411,139 @@ class WebRtcManager(
             ensureInitializedInternal()
             return checkNotNull(eglBase) { "WebRTC EGL 未初始化" }.eglBaseContext
         }
+
+    // ── 语音通话（复用同一条 PeerConnection） ─────────────────
+
+    /** 判断当前设备在会话中是否为控制端（控制端统一承担 SDP Offer 创建）。 */
+    fun isController(sessionId: String): Boolean = synchronized(sessionLock) {
+        currentSession?.takeIf { it.sessionId == sessionId }?.role == SessionRole.CONTROLLER
+    }
+
+    /**
+     * 在既有 PeerConnection 上追加双向音频轨。必须在会话已 CONNECTED 后调用。
+     * 同步等待 webRtcExecutor：接听方需要确认轨已挂上才回 CALL_ACCEPT。
+     */
+    suspend fun prepareAudioForCall(sessionId: String): Boolean {
+        val session = synchronized(sessionLock) {
+            currentSession?.takeIf { it.sessionId == sessionId && !it.closing }
+        } ?: return false
+        val attached = try {
+            withContext(Dispatchers.Default) {
+                webRtcExecutor.submit<Boolean> { attachLocalAudio(session) }
+                    .get(2, TimeUnit.SECONDS)
+            }
+        } catch (error: Exception) {
+            Log.w(TAG, "prepare audio failed session=$sessionId: ${error.message}")
+            false
+        }
+        Log.i(TAG, "prepare audio session=$sessionId attached=$attached")
+        if (!attached) return false
+        // 必须在 CALL_ACCEPT 之前确认前台服务已带 microphone 类型，
+        // 否则用户立刻切后台时后台启动限制会让切换失败且不再重试。
+        val fgsReady = updateCallAudioForegroundType(sessionId, microphone = true)
+        if (!fgsReady) Log.w(TAG, "prepare audio: foreground microphone type unconfirmed session=$sessionId")
+        return fgsReady
+    }
+
+    /**
+     * 控制端在收到 CALL_ACCEPT 后发起音频重协商。
+     * offer 中保留原有视频 m-line，仅新增音频 m-line；被控端回 answer。
+     */
+    fun createAudioOffer(sessionId: String) {
+        val session = synchronized(sessionLock) {
+            currentSession?.takeIf { it.sessionId == sessionId && !it.closing }
+        } ?: return
+        webRtcExecutor.execute {
+            val handle = session.peer
+            if (handle == null || session.role != SessionRole.CONTROLLER) {
+                Log.w(TAG, "create audio offer skipped session=$sessionId")
+                return@execute
+            }
+            if (handle.audioTransceiver == null && !attachLocalAudio(session)) return@execute
+            handle.audioOfferPending = true
+            _callAudioState.value = CallAudioState.Negotiating
+            Log.i(TAG, "create audio offer session=$sessionId")
+            createOffer(session, handle)
+        }
+    }
+
+    fun setLocalMuted(muted: Boolean) {
+        webRtcExecutor.execute {
+            val handle = synchronized(sessionLock) { currentSession?.peer } ?: return@execute
+            handle.localMuted = muted
+            handle.localAudioTrack?.setEnabled(!muted)
+            val remoteMuted = handle.remoteMuted
+            _callAudioState.value = CallAudioState.Active(muted, remoteMuted)
+        }
+    }
+
+    fun setRemoteMuted(muted: Boolean) {
+        webRtcExecutor.execute {
+            val handle = synchronized(sessionLock) { currentSession?.peer } ?: return@execute
+            handle.remoteMuted = muted
+            val localMuted = handle.localMuted
+            _callAudioState.value = CallAudioState.Active(localMuted, muted)
+        }
+    }
+
+    /** 挂断只做本地静音，不移除 transceiver、不再协商；轨在会话结束时统一释放。 */
+    fun endCallAudio() {
+        webRtcExecutor.execute {
+            val session = synchronized(sessionLock) { currentSession }
+            val handle = session?.peer
+            handle?.localAudioTrack?.setEnabled(false)
+            handle?.remoteAudioTrack?.setEnabled(false)
+            handle?.audioOfferPending = false
+            _callAudioState.value = CallAudioState.Idle
+            // 通话结束，前台服务切回 dataSync，避免非通话期间显示麦克风使用标识。
+            // 此处在媒体线程，结果无需等待；失败由回前台/重连时的补偿重新确认。
+            session?.let { activeSession ->
+                requestCallAudioForegroundType(activeSession, microphone = false)
+                    .invokeOnCompletion { Log.i(TAG, "foreground audio type reset session=${activeSession.sessionId}") }
+            }
+            Log.i(TAG, "call audio ended")
+        }
+    }
+
+    private fun attachLocalAudio(session: MediaSession): Boolean {
+        if (!isCurrent(session) || session.peer == null) return false
+        val factory = peerConnectionFactory ?: return false
+        val handle = session.peer ?: return false
+        if (handle.audioTransceiver != null) {
+            // 同一会话的第二次通话复用已有 transceiver；挂断时被禁用的轨必须重新启用。
+            handle.localMuted = false
+            handle.remoteMuted = false
+            handle.localAudioTrack?.setEnabled(true)
+            _callAudioState.value = CallAudioState.Negotiating
+            return true
+        }
+        return try {
+            val constraints = MediaConstraints().apply {
+                with(mandatory) {
+                    add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+                    add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+                    add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+                }
+            }
+            val source: AudioSource = factory.createAudioSource(constraints)
+            val track: AudioTrack = factory.createAudioTrack("clan-mic", source)
+            track.setEnabled(true)
+            handle.audioSource = source
+            handle.localAudioTrack = track
+            handle.audioTransceiver = handle.peerConnection.addTransceiver(
+                track,
+                RtpTransceiver.RtpTransceiverInit(
+                    RtpTransceiver.RtpTransceiverDirection.SEND_RECV,
+                    listOf("clan-audio"),
+                ),
+            )
+            _callAudioState.value = CallAudioState.Negotiating
+            true
+        } catch (error: Throwable) {
+            Log.e(TAG, "attach local audio failed", error)
+            false
+        }
+    }
 
     // ── 初始化与 PeerConnection 创建 ──────────────────────────
 
@@ -559,6 +786,27 @@ class WebRtcManager(
         val handle = session.peer ?: return
         handle.connectedReported.set(false)
         reportConnected(session, handle)
+        // 重连后重新确认麦克风前台类型，覆盖后台切换被系统拒绝的情形。
+        ensureCallAudioForegroundType()
+        resyncAudioNegotiationIfNeeded(session)
+    }
+
+    /**
+     * 服务端重连重放会补回断连窗口内的 offer/answer；若 3 秒后音频协商仍停在
+     * Negotiating 且本端 offer 未收到应答（例如旧服务端没有重放能力），再重发一次。
+     */
+    private fun resyncAudioNegotiationIfNeeded(session: MediaSession) {
+        val handle = session.peer ?: return
+        if (session.role != SessionRole.CONTROLLER) return
+        if (_callAudioState.value !is CallAudioState.Negotiating || !handle.audioOfferPending) return
+        if (handle.audioResyncJob?.isActive == true) return
+        handle.audioResyncJob = scope.launch {
+            delay(AUDIO_RESYNC_DELAY_MS)
+            if (!isCurrent(session) || session.peer !== handle) return@launch
+            if (_callAudioState.value !is CallAudioState.Negotiating || !handle.audioOfferPending) return@launch
+            Log.i(TAG, "resend audio offer after reconnect session=${session.sessionId}")
+            createAudioOffer(session.sessionId)
+        }
     }
 
     /** 事件已按提交顺序进入单线程 executor，因此这里的缓冲/处理不会和 start 并发。 */
@@ -576,6 +824,7 @@ class WebRtcManager(
         when (event) {
             is RemoteEvent.WebRtcOffer -> {
                 if (session.role != SessionRole.CONTROLLED) return
+                if (!markSignalSeen(handle, event.requestId, "OFFER")) return
                 Log.i(TAG, "recv offer session=${event.sessionId} chars=${event.sdp.length}")
                 markRemoteNegotiationSeen(handle)
                 enqueueRemoteDescription(session, handle, SessionDescription.Type.OFFER, event.sdp)
@@ -583,6 +832,7 @@ class WebRtcManager(
 
             is RemoteEvent.WebRtcAnswer -> {
                 if (session.role != SessionRole.CONTROLLER) return
+                if (!markSignalSeen(handle, event.requestId, "ANSWER")) return
                 Log.i(TAG, "recv answer session=${event.sessionId} chars=${event.sdp.length}")
                 markRemoteNegotiationSeen(handle)
                 enqueueRemoteDescription(session, handle, SessionDescription.Type.ANSWER, event.sdp)
@@ -597,6 +847,16 @@ class WebRtcManager(
                 handleRemoteIce(handle, event.candidate)
             }
         }
+    }
+
+    /** 重放的同一条 SDP 只处理一次；requestId 由服务端缓存原样带回。 */
+    private fun markSignalSeen(handle: PeerHandle, requestId: String?, type: String): Boolean {
+        if (requestId.isNullOrBlank()) return true
+        if (!handle.seenSignalIds.add(requestId)) {
+            Log.i(TAG, "duplicate $type ignored session=${handle.session.sessionId} requestId=$requestId")
+            return false
+        }
+        return true
     }
 
     private fun drainBufferedSignals(session: MediaSession) {
@@ -678,6 +938,8 @@ class WebRtcManager(
         }
         handle.pendingRemote = null
         handle.remoteApplyBusy = true
+        // 音频重协商期间新 m-line 的 ICE 必须先暂存，等新 remoteDescription 应用后再 drain。
+        handle.remoteDescriptionReady = false
         handle.peerConnection.setRemoteDescription(
             object : SdpObserverAdapter() {
                 override fun onSetSuccess() {
@@ -688,6 +950,19 @@ class WebRtcManager(
                         handle.remoteDescriptionReady = true
                         markRemoteNegotiationSeen(handle)
                         drainRemoteIce(handle)
+                        if (next.type == SessionDescription.Type.ANSWER) {
+                            handle.audioOfferPending = false
+                        }
+                        // 同一会话的第二次通话不会再次触发 onTrack；SDP 交换完成即视为音频已建立。
+                        if (handle.audioTransceiver != null &&
+                            _callAudioState.value is CallAudioState.Negotiating
+                        ) {
+                            handle.remoteAudioTrack?.let { track ->
+                                runCatching { track.setEnabled(true) }
+                                    .onFailure { Log.w(TAG, "re-enable remote audio track failed: ${it.message}") }
+                            }
+                            _callAudioState.value = CallAudioState.Active(handle.localMuted, handle.remoteMuted)
+                        }
                         if (next.type == SessionDescription.Type.OFFER) {
                             handle.answerBusy = true
                             createAnswer(session, handle)
@@ -912,13 +1187,23 @@ class WebRtcManager(
             override fun onRenegotiationNeeded() = Unit
 
             override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
-                attachRemoteTrack(session, receiver?.track())
+                val track = receiver?.track()
+                if (track is AudioTrack) {
+                    webRtcExecutor.execute { attachRemoteAudio(session, track) }
+                    return
+                }
+                attachRemoteTrack(session, track)
             }
 
             override fun onRemoveTrack(receiver: RtpReceiver?) = Unit
 
             override fun onTrack(transceiver: RtpTransceiver?) {
-                attachRemoteTrack(session, transceiver?.receiver?.track())
+                val track = transceiver?.receiver?.track()
+                if (track is AudioTrack) {
+                    webRtcExecutor.execute { attachRemoteAudio(session, track) }
+                    return
+                }
+                attachRemoteTrack(session, track)
             }
         }
 
@@ -1011,6 +1296,19 @@ class WebRtcManager(
 
             else -> Unit
         }
+    }
+
+    /** 远端音轨默认处于 disabled；收到后必须显式启用，WebRTC 音频引擎才会经系统输出播放。 */
+    private fun attachRemoteAudio(session: MediaSession, track: AudioTrack) {
+        if (!isCurrent(session)) return
+        val handle = session.peer ?: return
+        // 不按 id 过早返回：同一会话的第二次通话要重新启用上次挂断时禁用的远端轨。
+        runCatching { track.setEnabled(true) }
+            .onFailure { Log.w(TAG, "enable remote audio failed: ${it.message}") }
+        handle.remoteAudioTrack = track
+        handle.audioOfferPending = false
+        _callAudioState.value = CallAudioState.Active(handle.localMuted, handle.remoteMuted)
+        Log.i(TAG, "remote audio attached session=${session.sessionId}")
     }
 
     private fun attachRemoteTrack(session: MediaSession, track: MediaStreamTrack?) {
@@ -1213,9 +1511,28 @@ class WebRtcManager(
     private fun createMediaProjectionCallback(session: MediaSession): MediaProjection.Callback =
         object : MediaProjection.Callback() {
             override fun onStop() {
-                webRtcExecutor.execute { failSession(session, "屏幕捕获已停止") }
+                // 系统停止投影只影响视频；语音复用同一条 PeerConnection，不能一并 teardown。
+                webRtcExecutor.execute { onVideoCaptureStopped(session) }
             }
         }
+
+    /** 投影被系统停止：释放视频采集资源，保留 PeerConnection 与音频轨，等待重新授权。 */
+    private fun onVideoCaptureStopped(session: MediaSession) {
+        if (!isCurrent(session)) return
+        val handle = session.peer ?: return
+        Log.w(TAG, "screen capture stopped, voice session kept session=${session.sessionId}")
+        runCatching { handle.capturer?.stopCapture() }
+        runCatching { handle.capturer?.dispose() }
+        handle.capturer = null
+        runCatching { handle.surfaceTextureHelper?.dispose() }
+        handle.surfaceTextureHelper = null
+        runCatching { handle.videoSource?.dispose() }
+        handle.videoSource = null
+        runCatching { handle.localVideoTrack?.dispose() }
+        handle.localVideoTrack = null
+        screenCapture.markError("屏幕共享已暂停，语音仍在继续，请重新授权投屏")
+        updateScreenCapturePermission(active = false)
+    }
 
     // ── 生命周期 ───────────────────────────────────────────────
 
@@ -1258,11 +1575,19 @@ class WebRtcManager(
         webRtcExecutor.execute {
             // 先释放 MediaProjection/采集，再停前台服务；避免 FGS 先消失导致投影被系统提前终止。
             disposePeer(session)
-            if (session.role == SessionRole.CONTROLLED) {
-                // 若已有新的受控会话在复用该服务，不要误停新会话的采集。
-                val current = synchronized(sessionLock) { currentSession }
-                if (current == null || current.role != SessionRole.CONTROLLED) {
-                    ScreenCaptureService.stop(appContext)
+            val current = synchronized(sessionLock) { currentSession }
+            when (session.role) {
+                SessionRole.CONTROLLED -> {
+                    // 若已有新的受控会话在复用该服务，不要误停新会话的采集。
+                    if (current == null || current.role != SessionRole.CONTROLLED) {
+                        ScreenCaptureService.stop(appContext)
+                    }
+                }
+                SessionRole.CONTROLLER -> {
+                    // 若已有新的控制会话在复用该服务，不要误停新会话的保活。
+                    if (current == null || current.role != SessionRole.CONTROLLER) {
+                        ControlSessionService.stop(appContext)
+                    }
                 }
             }
         }
@@ -1286,6 +1611,8 @@ class WebRtcManager(
         cancelNegotiationWatchdog(handle)
         handle.reconnectJob?.cancel()
         handle.reconnectJob = null
+        handle.audioResyncJob?.cancel()
+        handle.audioResyncJob = null
         handle.statsProbe?.stop()
         handle.statsProbe = null
         handle.statsCollectJob?.cancel()
@@ -1310,6 +1637,13 @@ class WebRtcManager(
         runCatching { handle.surfaceTextureHelper?.dispose() }
         runCatching { handle.videoSource?.dispose() }
         runCatching { handle.localVideoTrack?.dispose() }
+        handle.remoteAudioTrack = null
+        runCatching { handle.localAudioTrack?.dispose() }
+        runCatching { handle.audioSource?.dispose() }
+        handle.localAudioTrack = null
+        handle.audioSource = null
+        handle.audioTransceiver = null
+        _callAudioState.value = CallAudioState.Idle
         runCatching { handle.peerConnection.close() }
         runCatching { handle.peerConnection.dispose() }
     }
@@ -1346,6 +1680,13 @@ class WebRtcManager(
         var capturer: VideoCapturer? = null
         var surfaceTextureHelper: SurfaceTextureHelper? = null
         var resolutionSink: VideoSink? = null
+        var audioSource: AudioSource? = null
+        var localAudioTrack: AudioTrack? = null
+        var remoteAudioTrack: AudioTrack? = null
+        var audioTransceiver: RtpTransceiver? = null
+        var audioOfferPending = false
+        var localMuted = false
+        var remoteMuted = false
         var displayListenerRegistered = false
         var captureWidth = 0
         var captureHeight = 0
@@ -1357,7 +1698,10 @@ class WebRtcManager(
         var answerBusy = false
         var reconnectJob: Job? = null
         var negotiationJob: Job? = null
+        var audioResyncJob: Job? = null
         var remoteNegotiationSeen = false
+        /** 服务端重放的 SDP 可能重复；按 requestId 去重，避免重复协商。 */
+        val seenSignalIds = mutableSetOf<String>()
         val connectedReported = AtomicBoolean(false)
 
         /** 延迟诊断探针；只在 PeerConnection 生命周期内存在。 */
@@ -1383,5 +1727,9 @@ class WebRtcManager(
 
     private companion object {
         const val TAG = "ClanWebRtc"
+        /** 接听时等待前台服务确认麦克风类型的最长时间。 */
+        const val FGS_SWITCH_TIMEOUT_MS = 1_000L
+        /** 重连后等待服务端重放的宽限时间，之后才考虑重发 offer。 */
+        const val AUDIO_RESYNC_DELAY_MS = 3_000L
     }
 }

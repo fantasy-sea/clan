@@ -9,11 +9,19 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- WebRTC: 网络切换监听(ICE 候选与网络质量) -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <!-- WebRTC 默认音频模块初始化需要；本应用只推视频，不采集/播放音频 -->
+    <!-- WebRTC 音频引擎与通话音频路由（听筒/外放模式） -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- 语音通话期间持有部分唤醒锁，避免切后台后 Doze 掐断信令心跳与协商 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 语音通话：麦克风采集，运行时申请 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <!-- 屏幕捕获: 前台服务 + MediaProjection 类型 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- 控制端保活前台服务: 数据同步(信令/控制) + 麦克风(后台语音通话) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <!--
       OAID 库为 IMEI/GUID 等未使用能力声明的权限，按最小必要原则移除；
       本应用只读取 OAID，不读取电话、系统设置或外部存储。
@@ -45,11 +53,19 @@
             </intent-filter>
         </activity>
 
-        <!-- 屏幕捕获前台服务: 先 startForeground，再消费 MediaProjection 授权令牌供 WebRTC 编码发送 -->
+        <!-- 屏幕捕获前台服务: 先 startForeground，再消费 MediaProjection 授权令牌供 WebRTC 编码发送。
+             语音通话追加麦克风类型，保证 Android 14+ 后台采集音频合法。 -->
         <service
             android:name=".service.ScreenCaptureService"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection" />
+            android:foregroundServiceType="mediaProjection|microphone" />
+
+        <!-- 控制端保活前台服务: 建立连接即以 dataSync 进入前台，通话时切到 microphone，
+             保证 App 后台仍持续接收画面、发送控制指令与进行语音通话。 -->
+        <service
+            android:name=".service.ControlSessionService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync|microphone" />
 
         <!-- 无障碍控制服务: 权限载体, 用户在系统设置中开启后才允许接受控制请求 -->
         <service

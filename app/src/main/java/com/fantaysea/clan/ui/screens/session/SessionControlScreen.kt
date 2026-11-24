@@ -59,19 +59,30 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.fantaysea.clan.core.di.LocalCallManager
 import com.fantaysea.clan.core.di.LocalClanRepository
 import com.fantaysea.clan.core.di.LocalNavigator
+import com.fantaysea.clan.core.di.LocalSessionTerminationCoordinator
 import com.fantaysea.clan.core.di.LocalWebRtcManager
+import com.fantaysea.clan.data.model.ActiveCall
 import com.fantaysea.clan.data.model.ControlCommand
 import com.fantaysea.clan.data.model.Device
 import com.fantaysea.clan.data.model.SessionRole
 import com.fantaysea.clan.data.model.SessionStatus
 import com.fantaysea.clan.data.repository.RemoteEvent
+import com.fantaysea.clan.media.CallAudioState
 import com.fantaysea.clan.media.RemoteVideoSize
 import com.fantaysea.clan.media.RemoteVideoState
 import com.fantaysea.clan.media.WebRtcStartResult
 import com.fantaysea.clan.media.WebRtcState
+import com.fantaysea.clan.ui.components.CallControlButtons
+import com.fantaysea.clan.ui.components.CallPulseDot
+import com.fantaysea.clan.ui.components.CallRequestDialog
 import com.fantaysea.clan.ui.components.RemoteVideoSurface
+import com.fantaysea.clan.ui.components.callStatusColor
+import com.fantaysea.clan.ui.components.callStatusText
+import com.fantaysea.clan.ui.components.formatCallTime
+import com.fantaysea.clan.ui.components.rememberMicrophonePermission
 import com.fantaysea.clan.ui.components.fitVideoRect
 import com.fantaysea.clan.ui.icons.ClanIcons
 import kotlinx.coroutines.delay
@@ -100,6 +111,8 @@ fun SessionControlScreen(peer: Device) {
     val navigator = LocalNavigator.current
     val repository = LocalClanRepository.current
     val webRtc = LocalWebRtcManager.current
+    val callManager = LocalCallManager.current
+    val termination = LocalSessionTerminationCoordinator.current
     val active by repository.activeSession.collectAsState()
     val session = active?.takeIf { it.role == SessionRole.CONTROLLER && it.peer.id == peer.id }
     val sessionId = session?.info?.sessionId
@@ -107,11 +120,14 @@ fun SessionControlScreen(peer: Device) {
     val mediaState by webRtc.state.collectAsState()
     val remoteVideoSize by webRtc.remoteVideoSize.collectAsState()
     val remoteVideoState by webRtc.remoteVideoState.collectAsState()
+    val call by callManager.callState.collectAsState()
+    val callAudio by callManager.audioState.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var showEndConfirm by remember { mutableStateOf(false) }
     var seconds by remember { mutableIntStateOf(0) }
+    var callSeconds by remember { mutableIntStateOf(0) }
     var permissionStatus by remember(sessionId) { mutableStateOf<RemoteEvent.PermissionStatus?>(null) }
     var lastNotifiedFailure by remember(sessionId) { mutableStateOf<String?>(null) }
 
@@ -172,6 +188,32 @@ fun SessionControlScreen(peer: Device) {
         }
     }
 
+    LaunchedEffect(Unit) {
+        callManager.messages.collect { message -> snackbarHostState.showSnackbar(message) }
+    }
+
+    val requestMicForStart = rememberMicrophonePermission(
+        onGranted = {
+            val sid = sessionId
+            if (sid != null && callManager.callState.value == null) {
+                scope.launch {
+                    runCatching { callManager.startCall(sid, peer) }
+                        .onFailure { snackbarHostState.showSnackbar(it.message ?: "发起通话失败") }
+                }
+            }
+        },
+        onDenied = { scope.launch { snackbarHostState.showSnackbar("需要麦克风权限才能通话") } },
+    )
+    val requestMicForAccept = rememberMicrophonePermission(
+        onGranted = { scope.launch { callManager.respond(accept = true) } },
+        onDenied = {
+            scope.launch {
+                callManager.respond(accept = false, reason = "MIC_PERMISSION_DENIED")
+                snackbarHostState.showSnackbar("需要麦克风权限才能接听")
+            }
+        },
+    )
+
     if (session == null) {
         SessionUnavailable(
             onBack = { navigator.back() },
@@ -187,30 +229,46 @@ fun SessionControlScreen(peer: Device) {
         }
     }
 
-    val sendCommand: (ControlCommand) -> Unit = { command ->
+    // 通话计时：仅在真正连通（Active）后开始累加，协商期间不跑秒，挂断后归零。
+    val callActive = call?.isActive == true
+    LaunchedEffect(callActive) {
+        if (!callActive) {
+            callSeconds = 0
+            return@LaunchedEffect
+        }
+        while (true) {
+            delay(1000.milliseconds)
+            callSeconds++
+        }
+    }
+
+    val sendCommand: (ControlCommand) -> Unit = sendCommand@{ command ->
         // 发送前按实时值复核所有前置条件：拖动过程中画面可能刚好停滞/重连，
         // 只看重组时捕获的布尔值不够。
         val activeSession = repository.activeSession.value
+        val currentCall = callManager.callState.value
+        if (currentCall != null && currentCall.isRinging) {
+            scope.launch { snackbarHostState.showSnackbar("通话等待接听中，已暂停远程操作") }
+            return@sendCommand
+        }
         val canSend = activeSession != null &&
-            activeSession.info.sessionId == sessionId &&
-            activeSession.role == SessionRole.CONTROLLER &&
-            activeSession.info.status == SessionStatus.CONNECTED &&
-            webRtc.state.value is WebRtcState.Connected &&
-            webRtc.remoteVideoState.value == RemoteVideoState.Streaming &&
-            webRtc.remoteVideoSize.value != null
+                activeSession.info.sessionId == sessionId &&
+                activeSession.role == SessionRole.CONTROLLER &&
+                activeSession.info.status == SessionStatus.CONNECTED &&
+                webRtc.state.value is WebRtcState.Connected &&
+                webRtc.remoteVideoState.value == RemoteVideoState.Streaming &&
+                webRtc.remoteVideoSize.value != null
         if (!canSend) {
             scope.launch { snackbarHostState.showSnackbar("画面未就绪，暂不能操作") }
         } else {
             val sid = sessionId
-            if (sid != null) {
-                scope.launch {
-                    runCatching { repository.sendControl(sid, command) }
-                        .onFailure {
-                            snackbarHostState.showSnackbar(
-                                it.message ?: "发送控制指令失败"
-                            )
-                        }
-                }
+            scope.launch {
+                runCatching { repository.sendControl(sid, command) }
+                    .onFailure {
+                        snackbarHostState.showSnackbar(
+                            it.message ?: "发送控制指令失败"
+                        )
+                    }
             }
         }
     }
@@ -224,7 +282,10 @@ fun SessionControlScreen(peer: Device) {
             remoteVideoSize = remoteVideoSize,
             permissionStatus = permissionStatus,
             seconds = seconds,
+            callSeconds = callSeconds,
             endConfirmVisible = showEndConfirm,
+            call = call,
+            callAudio = callAudio,
         ),
         snackbarHostState = snackbarHostState,
         video = { modifier -> RemoteVideoSurface(manager = webRtc, modifier = modifier) },
@@ -232,10 +293,7 @@ fun SessionControlScreen(peer: Device) {
         onConfirmEnd = {
             showEndConfirm = false
             scope.launch {
-                sessionId?.let { sid ->
-                    runCatching { repository.endSession(sid) }
-                    webRtc.stopFor(sid)
-                }
+                sessionId?.let { sid -> termination.end(sid, "controller_user") }
                 navigator.back()
             }
         },
@@ -245,6 +303,12 @@ fun SessionControlScreen(peer: Device) {
         onBackCommand = { sendCommand(ControlCommand.Back) },
         onHomeCommand = { sendCommand(ControlCommand.Home) },
         onRecentsCommand = { sendCommand(ControlCommand.Recents) },
+        onStartCall = requestMicForStart,
+        onAcceptCall = requestMicForAccept,
+        onRejectCall = { scope.launch { callManager.respond(accept = false) } },
+        onCancelCall = { scope.launch { callManager.hangUp() } },
+        onToggleMute = { scope.launch { callManager.toggleMute() } },
+        onHangUp = { scope.launch { callManager.hangUp() } },
     )
 }
 
@@ -262,22 +326,25 @@ internal data class ControlSessionUiState(
     val remoteVideoSize: RemoteVideoSize? = null,
     val permissionStatus: RemoteEvent.PermissionStatus? = null,
     val seconds: Int = 0,
+    val callSeconds: Int = 0,
     val endConfirmVisible: Boolean = false,
+    val call: ActiveCall? = null,
+    val callAudio: CallAudioState = CallAudioState.Idle,
 ) {
     /** WebRTC 已连通、已收到首帧，并且最近仍在持续收帧。 */
     val videoReady: Boolean
         get() = mediaState is WebRtcState.Connected &&
-            remoteVideoState == RemoteVideoState.Streaming &&
-            remoteVideoSize != null
+                remoteVideoState == RemoteVideoState.Streaming &&
+                remoteVideoSize != null
 
     /**
      * 控制端是否允许操作被控端。
      *
-     * 服务端只在会话 CONNECTED 后转发 CONTROL，因此服务端状态也必须满足；否则即使本地
-     * 已看到画面，发送也会被服务端拒绝。
+     * 服务端只在会话 CONNECTED 后转发 CONTROL，且在语音呼叫等待中（Requesting/Ringing）
+     * 暂停操作，防止控制端直接操作被控端的接听弹窗；接通（Active/Negotiating）或通话结束后自动恢复。
      */
     val canControl: Boolean
-        get() = connected && videoReady
+        get() = connected && videoReady && (call == null || call.inCall)
 }
 
 /**
@@ -302,62 +369,114 @@ internal fun ControlSessionScreenContent(
     onBackCommand: () -> Unit,
     onHomeCommand: () -> Unit,
     onRecentsCommand: () -> Unit,
+    onStartCall: () -> Unit = {},
+    onAcceptCall: () -> Unit = {},
+    onRejectCall: () -> Unit = {},
+    onCancelCall: () -> Unit = {},
+    onToggleMute: () -> Unit = {},
+    onHangUp: () -> Unit = {},
 ) {
     val peer = state.peer
     val canControl = state.canControl
 
-    Column (
+    Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF141414))
     ) {
 
 
-        // ── 顶部状态条：带上状态栏 inset，避免压到系统状态栏下面 ──
+        // ── 顶部状态条（通话态紧凑条）──
+        // 通话控件整合进顶部 chrome 区，镜像区不再叠加任何通话浮层。
+        // 这样控制端既能看到被控端完整的画面（含其底部通话条），自己的挂断也不会与被控端重叠。
+        val topCall = state.call
+        val topCallAccent =
+            if (topCall != null) callStatusColor(topCall, state.callAudio) else Color(0xFF81D4FA)
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding(),
             color = Color(0xCC141414),
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                StatusDot(canControl)
-                Spacer(modifier = Modifier.width(10.dp))
-                Column {
-                    Text(
-                        text = peer.deviceName,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                    )
-                    val statusText = when {
-                        state.mediaState is WebRtcState.Failed -> "媒体连接失败"
-                        state.mediaState is WebRtcState.Reconnecting -> "画面重连中…"
-                        canControl -> "画面正常 · 可远程操作"
-                        state.connected && state.remoteVideoState == RemoteVideoState.Stalled ->
-                            "画面中断 · 操作暂停"
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    StatusDot(canControl)
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = peer.deviceName,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                        )
+                        val statusText = when {
+                            topCall != null && topCall.inCall -> "语音通话中 · 可远程操作"
+                            topCall != null && topCall.isRinging ->
+                                if (topCall.isInitiator) "正在呼叫… · 远程操作已暂停" else "来电中 · 远程操作已暂停"
 
-                        state.connected -> "已连接 · 等待画面"
-                        else -> "连接中…"
+                            state.mediaState is WebRtcState.Failed -> "媒体连接失败"
+                            state.mediaState is WebRtcState.Reconnecting -> "画面重连中…"
+                            canControl -> "画面正常 · 可远程操作"
+                            state.connected && state.remoteVideoState == RemoteVideoState.Stalled ->
+                                "画面中断 · 操作暂停"
+
+                            state.connected -> "已连接 · 等待画面"
+                            else -> "连接中…"
+                        }
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (canControl) Color(0xFF81C784) else Color(0xFFFFB74D),
+                        )
                     }
                     Text(
-                        text = statusText,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (canControl) Color(0xFF81C784) else Color(0xFFFFB74D),
+                        text = formatDuration(state.seconds),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color(0xFFBDBDBD),
                     )
+                    // 未通话时保持单行布局：通话 + 结束按钮
+                    if (topCall == null || !topCall.inCall) {
+                        if (state.connected && state.mediaState is WebRtcState.Connected && topCall == null) {
+                            Spacer(modifier = Modifier.width(12.dp))
+                            TextButton(onClick = onStartCall) {
+                                Text("通话", color = Color(0xFF81D4FA))
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(4.dp))
+                        TextButton(onClick = onRequestEnd) {
+                            Text("结束", color = Color(0xFFFF6B6B))
+                        }
+                    }
                 }
-                Spacer(modifier = Modifier.weight(1f))
-                Text(
-                    text = formatDuration(state.seconds),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Color(0xFFBDBDBD),
-                )
-                Spacer(modifier = Modifier.width(12.dp))
-                TextButton(onClick = onRequestEnd) {
-                    Text("结束", color = Color(0xFFFF6B6B))
+                // 通话控制行：静音 / 挂断 / 结束停靠在顶部，不再悬浮于镜像之上
+                if (topCall != null && topCall.inCall) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CallPulseDot(color = topCallAccent)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = callStatusText(topCall, state.callAudio),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = topCallAccent,
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = formatCallTime(state.callSeconds),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color(0xFF9E9E9E),
+                        )
+                        Spacer(modifier = Modifier.weight(1f))
+                        CallControlButtons(
+                            call = topCall,
+                            onToggleMute = onToggleMute,
+                            onHangUp = onHangUp,
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        TextButton(onClick = onRequestEnd) {
+                            Text("结束", color = Color(0xFFFF6B6B))
+                        }
+                    }
                 }
             }
         }
@@ -470,6 +589,9 @@ internal fun ControlSessionScreenContent(
                     .align(Alignment.BottomCenter)
                     .padding(bottom = 12.dp),
             )
+            // 镜像区保持纯净：不再叠加控制端的通话浮层。
+            // 被控端自己的通话条会随画面一起镜像到此处（停靠在其画面底部），
+            // 两端控件分区明确，不会出现两个挂断按钮重叠。
         }
 
         // ── 底部控制条：带上导航栏 inset，避免压到系统导航栏下面 ──
@@ -509,6 +631,16 @@ internal fun ControlSessionScreenContent(
             }
 
         }
+    }
+
+    val ringingCall = state.call
+    if (ringingCall != null && ringingCall.isRinging) {
+        CallRequestDialog(
+            call = ringingCall,
+            onAcceptWithPermission = onAcceptCall,
+            onReject = onRejectCall,
+            onCancel = onCancelCall,
+        )
     }
 
     if (state.endConfirmVisible) {
@@ -584,7 +716,6 @@ private fun LockBanner(
         }
     }
 }
-
 
 
 @Composable

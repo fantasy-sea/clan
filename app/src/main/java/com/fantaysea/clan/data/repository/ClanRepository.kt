@@ -2,13 +2,17 @@ package com.fantaysea.clan.data.repository
 
 import androidx.compose.runtime.Immutable
 import com.fantaysea.clan.data.DeviceIdentifiers
+import com.fantaysea.clan.data.model.ActiveCall
 import com.fantaysea.clan.data.model.ActiveSession
+import com.fantaysea.clan.data.model.CallPhase
 import com.fantaysea.clan.data.model.ControlCommand
 import com.fantaysea.clan.data.model.Device
 import com.fantaysea.clan.data.model.IceCandidate
 import com.fantaysea.clan.data.model.LocalPermissions
 import com.fantaysea.clan.data.model.PairingCode
 import com.fantaysea.clan.data.model.SessionInfo
+import com.fantaysea.clan.data.ws.WsState
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -65,6 +69,16 @@ interface ClanRepository {
     /** 本机（被控端）的系统权限，供 PERMISSION_STATUS 回传。 */
     val localPermissions: StateFlow<LocalPermissions>
 
+    /** 当前语音通话；结束后清空。CallManager 以此作为 UI 的单一状态源。 */
+    val activeCall: StateFlow<ActiveCall?>
+
+    /**
+     * 实时信令连接状态。CallManager 用它暂停协商超时，避免 WS 断连时误报"通话建立失败"。
+     * 默认视为已连接，便于不需要真实连接的测试替身；真实实现必须覆盖。
+     */
+    val realtimeConnectionState: StateFlow<WsState>
+        get() = CONNECTED_STATE
+
     /**
      * 初始化注册本设备
      */
@@ -115,11 +129,41 @@ interface ClanRepository {
     suspend fun sendWebRtcAnswer(sessionId: String, requestId: String, sdp: String)
     suspend fun sendIceCandidate(sessionId: String, requestId: String, candidate: IceCandidate)
 
+    // ── 语音通话 ─────────────────────────────────────────────
+
+    /** 发起通话；本地先进入 Requesting，callId 由服务端回推后写入 activeCall。 */
+    suspend fun startCall(sessionId: String, peer: Device): String
+
+    /** 应答来电；拒绝时 reason 可写明 MIC_PERMISSION_DENIED。 */
+    suspend fun respondCall(sessionId: String, callId: String, accept: Boolean, reason: String? = null)
+
+    suspend fun endCall(sessionId: String, callId: String)
+    suspend fun cancelCall(sessionId: String, callId: String)
+    suspend fun setCallMuted(sessionId: String, callId: String, muted: Boolean)
+
+    /** 音频 SDP 完成后把 Negotiating 推进到 Active。 */
+    fun markCallActive(callId: String)
+
+    /** 静音是本地动作：更新状态但不发送信令（发送由 setCallMuted 负责）。 */
+    fun setCallLocalMuted(callId: String, muted: Boolean)
+
+    fun clearActiveCall(callId: String? = null)
+
     /** 更新本机权限状态；被控会话页据此发送 PERMISSION_STATUS。 */
     fun updateLocalPermissions(screenCapture: Boolean, accessibility: Boolean)
 
+    /**
+     * 扫描本地待结束会话队列并补发 endSession（冷启动 / 重连 / 回前台时调用）。
+     * 会跳过本进程仍合法进行中的会话；默认无操作，无持久化能力的实现无需处理。
+     */
+    suspend fun drainPendingEnds() {}
+
     /** 释放仓库持有的实时连接；默认无操作，未持有实时连接的实现无需处理。 */
     fun close() {}
+
+    companion object {
+        private val CONNECTED_STATE: StateFlow<WsState> = MutableStateFlow(WsState.Connected)
+    }
 }
 
 open class ClanServiceException(message: String, cause: Throwable? = null) :

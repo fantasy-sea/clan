@@ -25,17 +25,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.fantaysea.clan.core.di.LocalAppPreferences
+import com.fantaysea.clan.core.di.LocalCallManager
 import com.fantaysea.clan.core.di.LocalClanRepository
 import com.fantaysea.clan.core.di.LocalScreenCaptureManager
 import com.fantaysea.clan.core.di.LocalSelfDevice
+import com.fantaysea.clan.core.di.LocalSessionTerminationCoordinator
 import com.fantaysea.clan.core.di.LocalWebRtcManager
 import com.fantaysea.clan.core.navigation.AppNavigation
 import com.fantaysea.clan.data.AndroidDeviceIdentity
 import com.fantaysea.clan.data.AppPreferences
 import com.fantaysea.clan.data.repository.ClanRepository
 import com.fantaysea.clan.data.repository.DeviceRegistration
+import com.fantaysea.clan.media.CallManager
 import com.fantaysea.clan.media.ScreenCaptureManager
 import com.fantaysea.clan.media.WebRtcManager
+import com.fantaysea.clan.session.SessionTerminationCoordinator
 import com.fantaysea.clan.ui.screens.consent.PrivacyConsentScreen
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -52,6 +56,8 @@ fun App(
     clanRepository: ClanRepository,
     screenCaptureManager: ScreenCaptureManager,
     webRtcManager: WebRtcManager,
+    callManager: CallManager,
+    sessionTerminationCoordinator: SessionTerminationCoordinator,
     deviceIdentity: AndroidDeviceIdentity,
 ) {
     var attempt by remember { mutableIntStateOf(0) }
@@ -99,6 +105,8 @@ fun App(
                 IdentityState.Loading -> IdentityLoading()
                 IdentityState.Ready -> {
                     val selfDevice by clanRepository.self.collectAsState()
+                    // 身份初始化完成即补发上次进程遗留的待结束会话（前移到 WS Ready 之前）。
+                    LaunchedEffect(Unit) { sessionTerminationCoordinator.drainPendingEnds() }
                     //传入的值会传递给其下的所有子Composable
                     //其中所有Composable都能够访问LocalAppPreferences
                     CompositionLocalProvider(
@@ -108,6 +116,8 @@ fun App(
                         LocalSelfDevice provides selfDevice,
                         LocalScreenCaptureManager provides screenCaptureManager,
                         LocalWebRtcManager provides webRtcManager,
+                        LocalCallManager provides callManager,
+                        LocalSessionTerminationCoordinator provides sessionTerminationCoordinator,
                     ) {
                         AppNavigation()
                     }

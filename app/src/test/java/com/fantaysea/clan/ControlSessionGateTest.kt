@@ -1,5 +1,7 @@
 package com.fantaysea.clan
 
+import com.fantaysea.clan.data.model.ActiveCall
+import com.fantaysea.clan.data.model.CallPhase
 import com.fantaysea.clan.data.model.Device
 import com.fantaysea.clan.media.RemoteVideoSize
 import com.fantaysea.clan.media.RemoteVideoState
@@ -61,5 +63,35 @@ class ControlSessionGateTest {
     @Test
     fun `control is locked without a decoded video size`() {
         assertFalse(readyState().copy(remoteVideoSize = null).canControl)
+    }
+
+    @Test
+    fun `control is locked when call is requesting or ringing`() {
+        val requestingCall = ActiveCall(
+            callId = "call_1",
+            sessionId = "sess_1",
+            peer = peer,
+            isInitiator = true,
+            phase = CallPhase.Requesting,
+        )
+        assertFalse(readyState().copy(call = requestingCall).canControl)
+
+        val ringingCall = requestingCall.copy(isInitiator = false, phase = CallPhase.Ringing)
+        assertFalse(readyState().copy(call = ringingCall).canControl)
+    }
+
+    @Test
+    fun `control is restored when call is active or negotiating`() {
+        val activeCall = ActiveCall(
+            callId = "call_1",
+            sessionId = "sess_1",
+            peer = peer,
+            isInitiator = true,
+            phase = CallPhase.Active,
+        )
+        assertTrue(readyState().copy(call = activeCall).canControl)
+
+        val negotiatingCall = activeCall.copy(phase = CallPhase.Negotiating)
+        assertTrue(readyState().copy(call = negotiatingCall).canControl)
     }
 }

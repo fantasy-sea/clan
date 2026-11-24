@@ -6,8 +6,10 @@ import com.fantaysea.clan.core.navigation.NoOpNavigator
 import com.fantaysea.clan.data.AppPreferences
 import com.fantaysea.clan.data.model.Device
 import com.fantaysea.clan.data.repository.ClanRepository
+import com.fantaysea.clan.media.CallManager
 import com.fantaysea.clan.media.ScreenCaptureManager
 import com.fantaysea.clan.media.WebRtcManager
+import com.fantaysea.clan.session.SessionTerminationCoordinator
 
 //staticCompositionLocalOf 用于不常变化的、全局需要使用的变量（值发生变化时会追踪重组整个 Provider 的 content 范围）
 //顶层变量用于声明不会变化、全局需要使用的变量
@@ -28,6 +30,16 @@ val LocalScreenCaptureManager = staticCompositionLocalOf<ScreenCaptureManager> {
 /** 应用级 WebRTC 媒体管理器：控制端渲染、被控端采集都通过它。 */
 val LocalWebRtcManager = staticCompositionLocalOf<WebRtcManager> {
     error("未提供 WebRTC 管理器")
+}
+
+/** 语音通话总控：呼叫信令、音频轨与音频焦点的统一入口。 */
+val LocalCallManager = staticCompositionLocalOf<CallManager> {
+    error("未提供通话管理器")
+}
+
+/** 会话结束统一收口：所有结束入口与异常兜底都经由它。 */
+val LocalSessionTerminationCoordinator = staticCompositionLocalOf<SessionTerminationCoordinator> {
+    error("未提供会话结束协调器")
 }
 
 /**

@@ -10,4 +10,13 @@
     <string name="screen_capture_channel_name">屏幕共享</string>
     <string name="screen_capture_notification_title">正在共享屏幕</string>
     <string name="screen_capture_notification_text">家助正在将本机画面发送给已配对的设备</string>
+    <string name="screen_capture_call_notification_title">屏幕共享与语音通话中</string>
+    <string name="screen_capture_call_notification_text">家助正在共享屏幕并进行语音通话</string>
+
+    <!-- 控制端保活前台服务通知 -->
+    <string name="control_session_channel_name">远程控制</string>
+    <string name="control_session_notification_title">正在保持远程控制</string>
+    <string name="control_session_notification_text">家助正在后台保持与已配对设备的控制连接</string>
+    <string name="control_session_call_notification_title">远程控制语音通话中</string>
+    <string name="control_session_call_notification_text">家助正在后台进行语音通话并保持控制连接</string>
 </resources>

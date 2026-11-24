@@ -94,6 +94,10 @@ object WsProtocol {
     fun webrtcAnswerMessage(sessionId: String, requestId: String, sdp: String): String =
         encodeFrame(message("WEBRTC_ANSWER", requestId, sessionId, buildJsonObject { put("sdp", sdp) }))
 
+    /** 确认已收到对端信令；服务端据此移除重放缓存。旧版服务端会回 UNSUPPORTED_MESSAGE，客户端忽略。 */
+    fun signalAckMessage(sessionId: String, requestId: String): String =
+        encodeFrame(message("SIGNAL_ACK", requestId, sessionId, buildJsonObject { }))
+
     fun iceCandidateMessage(sessionId: String, requestId: String, candidate: IceCandidate): String =
         encodeFrame(
             message(
@@ -164,6 +168,46 @@ object WsProtocol {
                 payload = buildJsonObject {
                     put("screenCapture", screenCapture)
                     put("accessibility", accessibility)
+                },
+            ),
+        )
+
+    // ── 语音通话 ─────────────────────────────────────────────
+
+    fun callRequestMessage(sessionId: String, requestId: String): String =
+        encodeFrame(message("CALL_REQUEST", requestId, sessionId, buildJsonObject { }))
+
+    fun callAcceptMessage(sessionId: String, callId: String): String = callAckMessage("CALL_ACCEPT", sessionId, callId)
+
+    fun callRejectMessage(sessionId: String, callId: String, reason: String? = null): String =
+        callAckMessage("CALL_REJECT", sessionId, callId, reason)
+
+    fun callCancelMessage(sessionId: String, callId: String): String = callAckMessage("CALL_CANCEL", sessionId, callId)
+
+    fun callEndMessage(sessionId: String, callId: String): String = callAckMessage("CALL_END", sessionId, callId)
+
+    fun callMuteMessage(sessionId: String, callId: String, muted: Boolean): String =
+        encodeFrame(
+            message(
+                type = "CALL_MUTE",
+                requestId = callId,
+                sessionId = sessionId,
+                payload = buildJsonObject {
+                    put("callId", callId)
+                    put("muted", muted)
+                },
+            ),
+        )
+
+    private fun callAckMessage(type: String, sessionId: String, callId: String, reason: String? = null): String =
+        encodeFrame(
+            message(
+                type = type,
+                requestId = callId,
+                sessionId = sessionId,
+                payload = buildJsonObject {
+                    put("callId", callId)
+                    reason?.let { put("reason", it) }
                 },
             ),
         )

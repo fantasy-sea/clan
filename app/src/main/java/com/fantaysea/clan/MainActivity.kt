@@ -21,6 +21,8 @@ class MainActivity : ComponentActivity() {
                     clanRepository = clanApplication.repository,
                     screenCaptureManager = clanApplication.screenCaptureManager,
                     webRtcManager = clanApplication.webRtcManager,
+                    callManager = clanApplication.callManager,
+                    sessionTerminationCoordinator = clanApplication.sessionTerminationCoordinator,
                     deviceIdentity = clanApplication.deviceIdentity,
                 )
             }
