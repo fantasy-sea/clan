@@ -587,7 +587,9 @@ class RealClanRepository(
 
     override suspend fun cancelCall(sessionId: String, callId: String) {
         sendRealtime(WsProtocol.callCancelMessage(sessionId, callId))
-        clearActiveCall(callId)
+        // callId 在 CALL_RINGING 到达后才是服务端 ULID；若还是临时值服务端会按
+        // sessionId 兜底。本地无论如何立即清掉弹窗，传 null 忽略 ID 校验。
+        clearActiveCall(null)
     }
 
     override suspend fun setCallMuted(sessionId: String, callId: String, muted: Boolean) {
@@ -716,10 +718,10 @@ class RealClanRepository(
                 }
             }
 
-            is RemoteEvent.CallRejected -> finishRemoteCall(event.callId)
-            is RemoteEvent.CallCancelled -> finishRemoteCall(event.callId)
-            is RemoteEvent.CallTimeout -> finishRemoteCall(event.callId)
-            is RemoteEvent.CallEnded -> finishRemoteCall(event.callId)
+            is RemoteEvent.CallRejected  -> finishRemoteCallByAny(event.callId, event.sessionId)
+            is RemoteEvent.CallCancelled -> finishRemoteCallByAny(event.callId, event.sessionId)
+            is RemoteEvent.CallTimeout   -> finishRemoteCallByAny(event.callId, event.sessionId)
+            is RemoteEvent.CallEnded     -> finishRemoteCallByAny(event.callId, event.sessionId)
 
             is RemoteEvent.ControlResult -> {
                 if (event.result != RemoteEvent.SessionRequestResult.ACCEPTED) {
@@ -741,6 +743,21 @@ class RealClanRepository(
 
     private fun finishRemoteCall(callId: String) {
         if (mutableActiveCall.value?.callId == callId) mutableActiveCall.value = null
+    }
+
+    /**
+     * 终态事件（Rejected/Cancelled/Timeout/Ended）的统一清理入口。
+     * 兼容两种情形：
+     *   1. CALL_RINGING 已到达 → activeCall.callId 已替换为服务端 ULID，callId 精确匹配；
+     *   2. CALL_RINGING 尚未到达 → activeCall.callId 仍是本地临时 ID，
+     *      改用 sessionId + isInitiator + Requesting 阶段做兜底匹配。
+     */
+    private fun finishRemoteCallByAny(callId: String, sessionId: String) {
+        val current = mutableActiveCall.value ?: return
+        val matches = current.callId == callId ||
+            (current.sessionId == sessionId && current.isInitiator &&
+                current.phase == CallPhase.Requesting)
+        if (matches) mutableActiveCall.value = null
     }
 
     /**

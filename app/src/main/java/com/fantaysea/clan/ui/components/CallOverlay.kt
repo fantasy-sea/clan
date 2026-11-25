@@ -85,7 +85,10 @@ fun CallRequestDialog(
     AlertDialog(
         onDismissRequest = { if (!call.isInitiator) onReject() },
         properties = DialogProperties(
-            securePolicy = SecureFlagPolicy.SecureOn,
+            // SecureOn 会触发 FLAG_SECURE，导致 MediaProjection 虚拟显示暂停，
+            // 进而使 WebRTC 视频流中断并最终终止远程控制会话。改为 Inherit，
+            // 继承宿主 Activity 的安全标志即可。
+            securePolicy = SecureFlagPolicy.Inherit,
         ),
         title = { Text(if (call.isInitiator) "正在呼叫…" else "语音通话邀请") },
         text = {

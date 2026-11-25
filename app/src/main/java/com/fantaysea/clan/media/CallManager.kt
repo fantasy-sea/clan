@@ -417,9 +417,17 @@ class CallManager(
 
     private fun finishRemoteCall(callId: String, sessionId: String, message: String) {
         val call = repository.activeCall.value
-        if (call != null && call.callId != callId && call.sessionId != sessionId) return
+        // callId 匹配（CALL_RINGING 后），或 sessionId 匹配且发起方还在 Requesting
+        // 阶段（CALL_RINGING 还未到达，activeCall 仍持有临时 ID）。
+        val matches = call != null && (
+            call.callId == callId ||
+            (call.sessionId == sessionId && call.isInitiator &&
+                call.phase == CallPhase.Requesting)
+        )
+        if (!matches) return
         releaseLocal()
-        repository.clearActiveCall(callId)
+        // 传 null：无论 callId 是临时值还是 ULID，都强制清掉。
+        repository.clearActiveCall(null)
         prompt(message)
     }
 
