@@ -143,13 +143,15 @@ class DeviceListVm(
     /**
      * 刷新设备列表
      */
-    private suspend fun refreshDeviceList() {
+    private suspend fun refreshDeviceList(showLoading: Boolean = true) {
         // 服务端未开放设备绑定时不请求列表，直接展示不可用状态。
         if (BackendCapability.DEVICE_BINDINGS !in repository.capabilities) {
             _uiState.update { it.copy(pageState = DeviceListState.Unavailable) }
             return
         }
-        _uiState.update { it.copy(pageState = DeviceListState.Loading) }
+        if (showLoading) {
+            _uiState.update { it.copy(pageState = DeviceListState.Loading) }
+        }
         // runCatching 可以处理异常 若没有异常则可以进一步链式处理
         runCatching {
             repository.fetchDevices()
@@ -359,6 +361,13 @@ class DeviceListVm(
      * ui 重新获取设备列表
      */
     fun retry() = viewModelScope.launch { refreshDeviceList() }
+
+    /**
+     * 回到前台或从会话页返回时刷新在线状态：不切换 Loading，避免列表闪烁。
+     * 在线状态以 REST 为准，presence 推送只做增量更新；服务端 30 秒宽限内重连
+     * 可能不广播 DEVICE_ONLINE，必须主动拉一次才能把「离线」纠正回来。
+     */
+    fun refreshSilently() = viewModelScope.launch { refreshDeviceList(showLoading = false) }
     // ── 配对弹窗 ─────────────────────────────────────────────
     /**
     ui 打开配对弹窗

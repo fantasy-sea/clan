@@ -11,13 +11,14 @@ import android.view.Display
 import android.view.WindowManager
 import com.fantaysea.clan.data.model.IceCandidate as RemoteIceCandidate
 import com.fantaysea.clan.data.model.SessionRole
+import com.fantaysea.clan.data.model.SessionStatus
 import com.fantaysea.clan.data.repository.ClanRepository
 import com.fantaysea.clan.data.repository.RemoteEvent
 import com.fantaysea.clan.service.ControlSessionService
 import com.fantaysea.clan.service.ScreenCaptureService
+import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CompletableDeferred
@@ -141,9 +142,13 @@ class WebRtcManager(
     private val _remoteVideoSize = MutableStateFlow<RemoteVideoSize?>(null)
     val remoteVideoSize: StateFlow<RemoteVideoSize?> = _remoteVideoSize.asStateFlow()
 
-    /** 延迟诊断快照；供 adb 日志与可选调试 UI 使用，不参与业务逻辑。 */
+    /** 本端延迟快照；供 adb 日志与会话页网络指标展示使用，不参与业务逻辑。 */
     private val _statsSnapshot = MutableStateFlow(WebRtcStatsProbe.StatsSnapshot())
     val statsSnapshot: StateFlow<WebRtcStatsProbe.StatsSnapshot> = _statsSnapshot.asStateFlow()
+
+    /** 对端上报的网络指标；由 DataChannel 每 2 秒刷新，断线或超时后清空。 */
+    private val _peerStats = MutableStateFlow<PeerNetworkStats?>(null)
+    internal val peerStats: StateFlow<PeerNetworkStats?> = _peerStats.asStateFlow()
 
     private val remoteVideoHealth = RemoteVideoHealthTracker()
     private val _remoteVideoState = MutableStateFlow<RemoteVideoState>(RemoteVideoState.Idle)
@@ -204,6 +209,7 @@ class WebRtcManager(
         _remoteVideoSize.value = null
         remoteVideoHealth.reset()
         _remoteVideoState.value = RemoteVideoState.WaitingFirstFrame
+        armPrepareWatchdog(session)
         // 建立连接即启动控制端前台服务：App 后台仍保持通话与控制。
         try {
             requestControlFgs(sessionId)
@@ -229,12 +235,15 @@ class WebRtcManager(
         ) {
             return WebRtcStartResult.ALREADY_STARTED
         }
+        // 必须先回收旧会话再检查授权：teardown 会执行采集/前台服务清理，
+        // 若顺序反过来，第二会话刚拿到的一次性令牌可能被旧会话的清理误删。
+        existing?.let { teardown(it, WebRtcState.Idle, endSession = false) }
+
         // 只认「待消费的一次性令牌」；Starting/Capturing 但 currentSession 已丢失时不能复用旧状态，
         // 否则会误以为仍有可用授权而静默不启动媒体。
         if (!screenCapture.hasPendingConsent()) {
             return WebRtcStartResult.NEEDS_CAPTURE_CONSENT
         }
-        existing?.let { teardown(it, WebRtcState.Idle, endSession = false) }
 
         Log.i(TAG, "start controlled session=$sessionId")
         val session = MediaSession(sessionId, SessionRole.CONTROLLED)
@@ -248,6 +257,7 @@ class WebRtcManager(
             currentSession = session
         }
         _state.value = WebRtcState.Preparing
+        armPrepareWatchdog(session)
         _remoteVideoSize.value = null
         remoteVideoHealth.reset()
         _remoteVideoState.value = RemoteVideoState.Idle
@@ -267,7 +277,7 @@ class WebRtcManager(
     internal fun onCaptureServiceStarted(sessionId: String): Boolean {
         val session = synchronized(sessionLock) {
             currentSession?.takeIf {
-                it.sessionId == sessionId && it.role == SessionRole.CONTROLLED
+                it.sessionId == sessionId && it.role == SessionRole.CONTROLLED && !it.closing
             }
         } ?: return false
         webRtcExecutor.execute { beginControlledCapture(session) }
@@ -278,7 +288,7 @@ class WebRtcManager(
     internal fun onCaptureServiceDestroyed(sessionId: String, reason: String) {
         val session = synchronized(sessionLock) {
             currentSession?.takeIf {
-                it.sessionId == sessionId && it.role == SessionRole.CONTROLLED
+                it.sessionId == sessionId && it.role == SessionRole.CONTROLLED && !it.closing
             }
         } ?: return
         webRtcExecutor.execute { failSession(session, reason) }
@@ -606,10 +616,21 @@ class WebRtcManager(
             ensureInitializedInternal()
             val handle = createPeer(session)
             session.peer = handle
+            cancelPrepareWatchdog(session)
             handle.peerConnection.addTransceiver(
                 MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
                 RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY),
             )
+            // 必须在 createOffer 前创建数据通道，否则 application m-line 不会进入 offer。
+            runCatching {
+                handle.peerConnection.createDataChannel(
+                    WebRtcConfig.PEER_STATS_CHANNEL_LABEL,
+                    DataChannel.Init(),
+                )
+            }.getOrNull()?.let { channel ->
+                handle.dataChannel = channel
+                channel.registerObserver(createPeerStatsObserver(session, handle, channel))
+            }
             // 必须在 createOffer 前设定 codec 偏好，否则 SDP m-line 顺序已定。
             applyPreferredCodecs(handle.peerConnection, SessionRole.CONTROLLER)
             synchronized(sessionLock) {
@@ -641,6 +662,7 @@ class WebRtcManager(
             val (width, height) = captureSize()
             val handle = createPeer(session)
             session.peer = handle
+            cancelPrepareWatchdog(session)
 
             val capturer = ScreenCapturerAndroid(
                 consent.resultData,
@@ -684,7 +706,7 @@ class WebRtcManager(
             }
             if (aborted) {
                 disposePeer(session)
-                screenCapture.markStopped()
+                screenCapture.discardConsent()
                 updateScreenCapturePermission(active = false)
                 ScreenCaptureService.stop(appContext)
                 return
@@ -716,7 +738,28 @@ class WebRtcManager(
                     is RemoteEvent.SessionConnected ->
                         webRtcExecutor.execute { warnIfConnectedBeforeSdp(event.sessionId) }
 
+                    // 服务端拒绝 OFFER/ANSWER/ICE 时不再让本端干等 watchdog：
+                    // 会话未连通前收到这些错误立即失败并给出具体原因。
+                    is RemoteEvent.SessionError -> webRtcExecutor.execute { onSessionError(event) }
+
                     else -> Unit
+                }
+            }
+        }
+        // 服务端确认 CONNECTED（WS 事件或 REST 对账）后立即停止上报重试循环；
+        // 若会话刚从 REQUESTING 进入 CONNECTING（SESSION_STARTED 丢失后由对账补上），
+        // 此时媒体可能早已连通，需要立即启动上报，而不是等下一次 PeerConnection 回调。
+        scope.launch {
+            repository.activeSession.collect { active ->
+                val session = synchronized(sessionLock) { currentSession } ?: return@collect
+                val handle = session.peer ?: return@collect
+                val sameSession = active?.info?.sessionId == session.sessionId
+                val confirmed = sameSession && active?.info?.status == SessionStatus.CONNECTED
+                if (confirmed || !sameSession) {
+                    handle.connectReportJob?.cancel()
+                    handle.connectReportJob = null
+                } else if (active?.info?.status == SessionStatus.CONNECTING) {
+                    reportConnected(session, handle)
                 }
             }
         }
@@ -773,6 +816,28 @@ class WebRtcManager(
         )
     }
 
+    private fun onSessionError(event: RemoteEvent.SessionError) {
+        val session = synchronized(sessionLock) { currentSession } ?: return
+        if (event.sessionId != session.sessionId) return
+        // 已连通后的 CONTROL/通话错误由 UI 提示，不在这里结束媒体。
+        if (_state.value is WebRtcState.Connected) return
+        val reason = when (event.code) {
+            "DEVICE_OFFLINE" -> "对方实时连接已断开，请稍后重试"
+            "SESSION_INVALID_STATE", "SESSION_NOT_FOUND" -> "会话状态已变化，请重新发起控制"
+            "SESSION_NOT_ALLOWED" -> "会话校验失败，请重新发起控制"
+            "RATE_LIMITED" -> event.retryAfter?.let { "操作过于频繁，请在 ${it} 秒后重试" }
+                ?: "操作过于频繁，请稍后重试"
+
+            else -> return
+        }
+        Log.w(
+            TAG,
+            "fail fast on server error code=${event.code} session=${session.sessionId} " +
+                "role=${session.role}",
+        )
+        failSession(session, reason)
+    }
+
     private fun onRealtimeReady() {
         val session = synchronized(sessionLock) { currentSession } ?: return
         // 重连期间可能漏掉 SESSION_ENDED：仓库在 AUTH_SUCCESS 后已按 sessionId 对账，
@@ -784,7 +849,9 @@ class WebRtcManager(
         }
         if (_state.value !is WebRtcState.Connected) return
         val handle = session.peer ?: return
-        handle.connectedReported.set(false)
+        // 重连后强制重启一轮上报：旧循环可能已在退避等待中，重启可立即补一次。
+        handle.connectReportJob?.cancel()
+        handle.connectReportJob = null
         reportConnected(session, handle)
         // 重连后重新确认麦克风前台类型，覆盖后台切换被系统拒绝的情形。
         ensureCallAudioForegroundType()
@@ -861,6 +928,53 @@ class WebRtcManager(
 
     private fun drainBufferedSignals(session: MediaSession) {
         signalBuffer.take(session.sessionId).forEach { onSignal(it) }
+    }
+
+    /**
+     * 媒体准备看门狗：从会话进入 Preparing 起算，直到 PeerConnection 创建完成。
+     *
+     * 被控端的采集授权/前台服务启动、控制端的 offer 创建都可能卡住，而此时还没有
+     * PeerConnection 回调可依赖；没有这个定时器只能等对端 90/120 秒超时。
+     */
+    private fun armPrepareWatchdog(session: MediaSession) {
+        session.prepareJob?.cancel()
+        session.prepareJob = scope.launch {
+            delay(WebRtcConfig.MEDIA_PREPARE_TIMEOUT_MS)
+            webRtcExecutor.execute {
+                if (!isCurrent(session) || session.peer != null) return@execute
+                val reason = when (session.role) {
+                    SessionRole.CONTROLLED -> "屏幕共享未能在预期时间内启动，请重新授权后再试"
+                    SessionRole.CONTROLLER -> "画面连接未能在预期时间内启动，请重新发起控制"
+                }
+                Log.w(TAG, "prepare timeout session=${session.sessionId} role=${session.role}")
+                failSession(session, reason)
+            }
+        }
+    }
+
+    private fun cancelPrepareWatchdog(session: MediaSession) {
+        session.prepareJob?.cancel()
+        session.prepareJob = null
+    }
+
+    /** SDP 已互换但 P2P 迟迟不连通：ICE 黑洞时不能只等服务端 120s。 */
+    private fun armConnectWatchdog(session: MediaSession, handle: PeerHandle) {
+        if (!isCurrent(session) || session.peer !== handle) return
+        if (handle.connectWatchdogJob?.isActive == true) return
+        handle.connectWatchdogJob = scope.launch {
+            delay(WebRtcConfig.MEDIA_CONNECT_TIMEOUT_MS)
+            webRtcExecutor.execute {
+                if (!isCurrent(session) || session.peer !== handle) return@execute
+                if (_state.value is WebRtcState.Connected) return@execute
+                Log.w(TAG, "connect timeout session=${session.sessionId} role=${session.role}")
+                failSession(session, "画面通道未能建立，请检查两端网络后重新发起控制")
+            }
+        }
+    }
+
+    private fun cancelConnectWatchdog(handle: PeerHandle) {
+        handle.connectWatchdogJob?.cancel()
+        handle.connectWatchdogJob = null
     }
 
     /**
@@ -949,6 +1063,7 @@ class WebRtcManager(
                         handle.remoteApplyBusy = false
                         handle.remoteDescriptionReady = true
                         markRemoteNegotiationSeen(handle)
+                        armConnectWatchdog(session, handle)
                         drainRemoteIce(handle)
                         if (next.type == SessionDescription.Type.ANSWER) {
                             handle.audioOfferPending = false
@@ -1182,7 +1297,10 @@ class WebRtcManager(
 
             override fun onRemoveStream(stream: MediaStream?) = Unit
 
-            override fun onDataChannel(channel: DataChannel?) = Unit
+            override fun onDataChannel(channel: DataChannel?) {
+                if (channel == null) return
+                webRtcExecutor.execute { attachPeerStatsChannel(session, channel) }
+            }
 
             override fun onRenegotiationNeeded() = Unit
 
@@ -1207,6 +1325,69 @@ class WebRtcManager(
             }
         }
 
+    /**
+     * 挂接双方互报网络指标的通道。
+     *
+     * 通道由控制端在 offer 前创建，被控端在这里从 onDataChannel 收到；
+     * 同一个通道双向可用，两端各自发送本端快照。
+     */
+    private fun attachPeerStatsChannel(session: MediaSession, channel: DataChannel) {
+        val handle = if (isCurrent(session)) session.peer else null
+        if (handle == null) {
+            runCatching { channel.dispose() }
+            return
+        }
+        handle.dataChannel?.let { old -> runCatching { old.dispose() } }
+        handle.dataChannel = channel
+        channel.registerObserver(createPeerStatsObserver(session, handle, channel))
+        _peerStats.value = null
+    }
+
+    private fun createPeerStatsObserver(
+        session: MediaSession,
+        handle: PeerHandle,
+        channel: DataChannel,
+    ): DataChannel.Observer = object : DataChannel.Observer {
+        override fun onBufferedAmountChange(previousAmount: Long) = Unit
+
+        override fun onStateChange() {
+            if (channel.state() == DataChannel.State.OPEN) {
+                Log.i(TAG, "stats channel open session=${session.sessionId} role=${session.role}")
+            }
+        }
+
+        override fun onMessage(buffer: DataChannel.Buffer) {
+            if (buffer.binary) return
+            // ByteBuffer 只在回调期间有效，必须先拷贝再解析。
+            val bytes = ByteArray(buffer.data.remaining())
+            buffer.data.get(bytes)
+            val stats = PeerNetworkStatsCodec.decode(bytes.toString(Charsets.UTF_8)) ?: return
+            webRtcExecutor.execute {
+                if (!isCurrent(session) || session.peer !== handle) return@execute
+                _peerStats.value = stats
+                handle.peerStatsTimeoutJob?.cancel()
+                handle.peerStatsTimeoutJob = scope.launch {
+                    delay(WebRtcConfig.PEER_STATS_STALE_TIMEOUT_MS)
+                    if (isCurrent(session) && session.peer === handle) {
+                        _peerStats.value = null
+                    }
+                }
+            }
+        }
+    }
+
+    /** 把本端最新快照发给对端；通道未打开时静默跳过，下一轮采样会重试。 */
+    private fun sendPeerStats(handle: PeerHandle, snapshot: WebRtcStatsProbe.StatsSnapshot) {
+        val channel = handle.dataChannel ?: return
+        if (channel.state() != DataChannel.State.OPEN) return
+        val payload = PeerNetworkStatsCodec.encode(snapshot.toPeerNetworkStats())
+        runCatching {
+            channel.send(
+                DataChannel.Buffer(ByteBuffer.wrap(payload.toByteArray(Charsets.UTF_8)), false)
+            )
+        }.onFailure { Log.w(TAG, "send peer stats failed: ${it.message}") }
+    }
+
     private fun postConnectionState(
         session: MediaSession,
         newState: PeerConnection.PeerConnectionState,
@@ -1227,6 +1408,7 @@ class WebRtcManager(
         when (newState) {
             PeerConnection.PeerConnectionState.CONNECTED -> {
                 cancelNegotiationWatchdog(handle)
+                cancelConnectWatchdog(handle)
                 handle.reconnectJob?.cancel()
                 handle.reconnectJob = null
                 _state.value = WebRtcState.Connected
@@ -1239,7 +1421,10 @@ class WebRtcManager(
                     )
                     handle.statsProbe = probe
                     handle.statsCollectJob = scope.launch {
-                        probe.snapshot.collect { _statsSnapshot.value = it }
+                        probe.snapshot.collect { snapshot ->
+                            _statsSnapshot.value = snapshot
+                            sendPeerStats(handle, snapshot)
+                        }
                     }
                 }
                 handle.statsProbe?.start()
@@ -1266,6 +1451,8 @@ class WebRtcManager(
             }
 
             PeerConnection.PeerConnectionState.DISCONNECTED -> {
+                handle.connectReportJob?.cancel()
+                handle.connectReportJob = null
                 if (handle.reconnectJob != null) return
                 if (session.role == SessionRole.CONTROLLER) {
                     // 断开后旧画面随时可能冻结，立即收回操作权，等重连后的新帧再解锁。
@@ -1273,6 +1460,10 @@ class WebRtcManager(
                     _remoteVideoState.value = RemoteVideoState.WaitingFirstFrame
                 }
                 handle.statsProbe?.stop()
+                // 断线后对端指标随时会过期，立即收回到「检测中」。
+                _peerStats.value = null
+                handle.peerStatsTimeoutJob?.cancel()
+                handle.peerStatsTimeoutJob = null
                 handle.lastFrameAtMs = 0L
                 _state.value = WebRtcState.Reconnecting
                 handle.reconnectJob = scope.launch {
@@ -1366,18 +1557,43 @@ class WebRtcManager(
         }
     }
 
+    /**
+     * 在 PeerConnection 连通后上报 SESSION_CONNECTED，并持续重试直到服务端确认。
+     *
+     * 只发一次会在 WS 抖动/服务端广播丢失时让控制端永久停在「连接中…」；这里用
+     * [ConnectReportBackoff] 的确定性预算重报，服务端 `connect()` 幂等并会向请求方补发
+     * CONNECTED，因此重报既能兜底丢帧，也能自愈「服务端已 CONNECTED 但本端没收到」。
+     */
     private fun reportConnected(session: MediaSession, handle: PeerHandle) {
         if (!isCurrent(session)) return
-        if (!handle.connectedReported.compareAndSet(false, true)) return
-        Log.i(TAG, "report SESSION_CONNECTED session=${session.sessionId} role=${session.role}")
-        scope.launch {
-            try {
-                repository.sendSessionConnected(session.sessionId)
-            } catch (error: Exception) {
-                Log.w(TAG, "send SESSION_CONNECTED failed: ${error.message}")
-                handle.connectedReported.set(false)
+        synchronized(handle) {
+            if (handle.connectReportJob?.isActive == true) return
+            handle.connectReportJob = scope.launch {
+                var attempt = 0
+                while (isActive) {
+                    val waitMs = ConnectReportBackoff.delayFor(attempt) ?: break
+                    if (waitMs > 0) delay(waitMs)
+                    if (!shouldReportConnected(session, handle)) break
+                    Log.i(TAG, "report SESSION_CONNECTED attempt=$attempt session=${session.sessionId} role=${session.role}")
+                    if (attempt == 0) {
+                        // 立即对账：若服务端早已 CONNECTED（只是本端漏帧），不必等下一个轮询周期。
+                        runCatching { repository.refreshActiveSession() }
+                    }
+                    runCatching { repository.sendSessionConnected(session.sessionId) }
+                        .onFailure { Log.w(TAG, "send SESSION_CONNECTED failed: ${it.message}") }
+                    attempt++
+                }
             }
         }
+    }
+
+    /** 只有「媒体仍连通且服务端会话尚未确认」时才值得重报，避免对已结束/已确认的会话空转。 */
+    private fun shouldReportConnected(session: MediaSession, handle: PeerHandle): Boolean {
+        if (!isCurrent(session) || session.peer !== handle) return false
+        if (_state.value !is WebRtcState.Connected) return false
+        val active = repository.activeSession.value ?: return false
+        return active.info.sessionId == session.sessionId &&
+            active.info.status == SessionStatus.CONNECTING
     }
 
     // ── 编码约束与 codec 偏好 ─────────────────────────────────
@@ -1567,9 +1783,13 @@ class WebRtcManager(
             screenCapture.markStopped()
             updateScreenCapturePermission(active = false)
         }
+        cancelPrepareWatchdog(session)
         _remoteVideoSize.value = null
         remoteVideoHealth.reset()
         _remoteVideoState.value = RemoteVideoState.Idle
+        // 快照是全 App 单例：会话结束必须清零，否则新会话页会残留上一会话的指标。
+        _statsSnapshot.value = WebRtcStatsProbe.StatsSnapshot()
+        _peerStats.value = null
         _state.value = nextState
         signalBuffer.clear(session.sessionId)
         webRtcExecutor.execute {
@@ -1609,14 +1829,21 @@ class WebRtcManager(
         val handle = session.peer ?: return
         session.peer = null
         cancelNegotiationWatchdog(handle)
+        cancelConnectWatchdog(handle)
         handle.reconnectJob?.cancel()
         handle.reconnectJob = null
+        handle.connectReportJob?.cancel()
+        handle.connectReportJob = null
         handle.audioResyncJob?.cancel()
         handle.audioResyncJob = null
         handle.statsProbe?.stop()
         handle.statsProbe = null
         handle.statsCollectJob?.cancel()
         handle.statsCollectJob = null
+        handle.peerStatsTimeoutJob?.cancel()
+        handle.peerStatsTimeoutJob = null
+        runCatching { handle.dataChannel?.dispose() }
+        handle.dataChannel = null
 
         val remoteTrack = handle.remoteVideoTrack
         if (remoteTrack != null) {
@@ -1668,6 +1895,9 @@ class WebRtcManager(
 
         @Volatile
         var closing: Boolean = false
+
+        /** Preparing 阶段看门狗；PeerConnection 创建后取消。 */
+        var prepareJob: Job? = null
     }
 
     /** 一条会话对应的 WebRTC 资源；除标记 volatile 的字段外只在 [webRtcExecutor] 上访问。 */
@@ -1698,15 +1928,24 @@ class WebRtcManager(
         var answerBusy = false
         var reconnectJob: Job? = null
         var negotiationJob: Job? = null
+        /** SDP 已互换但 P2P 未连通时的兜底看门狗。 */
+        var connectWatchdogJob: Job? = null
         var audioResyncJob: Job? = null
+        /** SESSION_CONNECTED 上报循环；媒体连通且服务端尚未确认时存活。 */
+        @Volatile
+        var connectReportJob: Job? = null
         var remoteNegotiationSeen = false
         /** 服务端重放的 SDP 可能重复；按 requestId 去重，避免重复协商。 */
         val seenSignalIds = mutableSetOf<String>()
-        val connectedReported = AtomicBoolean(false)
 
         /** 延迟诊断探针；只在 PeerConnection 生命周期内存在。 */
         var statsProbe: WebRtcStatsProbe? = null
         var statsCollectJob: Job? = null
+
+        /** 双方互报网络指标的通道；控制端创建，被控端从 onDataChannel 接收。 */
+        @Volatile
+        var dataChannel: DataChannel? = null
+        var peerStatsTimeoutJob: Job? = null
 
         /** 上一帧到达的 elapsedRealtime，用于计算帧间隔 P50/P95；解码线程写、观测线程读。 */
         @Volatile

@@ -25,6 +25,8 @@ data class ActiveCall(
     val expiresAt: Long? = null,
     /** 结束/拒绝原因码，用于 UI 给出明确提示。 */
     val reason: String? = null,
+    /** 主叫发起时的本地临时 requestId；用于 CALL_RINGING 换号后仍能关联服务端 ERROR。 */
+    val clientRequestId: String? = null,
 ) {
     val isRinging: Boolean
         get() = phase == CallPhase.Requesting || phase == CallPhase.Ringing

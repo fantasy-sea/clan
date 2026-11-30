@@ -96,8 +96,23 @@ class ScreenCaptureManager(context: Context) {
         synchronized(lock) { _state.value = ScreenCaptureState.Capturing }
     }
 
-    /** 采集停止：令牌已消费，必须重新授权；同时结束当前授权状态。 */
+    /**
+     * 采集停止：已消费的令牌作废，必须重新授权。
+     *
+     * 未消费（Ready）的令牌必须保留：旧会话的 teardown 可能晚于新会话的系统授权回调，
+     * 此时清空会把新会话刚拿到的一次性令牌误删，导致第二会话永远无法启动采集。
+     * 需要无条件丢弃时调用 [discardConsent]。
+     */
     fun markStopped() {
+        synchronized(lock) {
+            if (pendingConsent != null && _state.value == ScreenCaptureState.Ready) return
+            pendingConsent = null
+            _state.value = ScreenCaptureState.NoConsent
+        }
+    }
+
+    /** 明确丢弃未消费的授权（会话已被替换/用户取消时使用）。 */
+    fun discardConsent() {
         synchronized(lock) {
             pendingConsent = null
             _state.value = ScreenCaptureState.NoConsent

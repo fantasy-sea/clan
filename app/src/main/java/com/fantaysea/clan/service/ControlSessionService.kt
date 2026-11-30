@@ -84,6 +84,8 @@ class ControlSessionService : Service() {
     }
 
     private var sessionId: String? = null
+    /** 本实例 startForeground 成功时对应的会话；onDestroy 必须上报它，不能用可能已被新 start 覆盖的 [sessionId]。 */
+    private var startedSessionId: String? = null
     private var foregroundStarted = false
     private var microphoneActive = false
 
@@ -129,9 +131,15 @@ class ControlSessionService : Service() {
         // 初始启动（或服务被回收后通话回调重建）：同一会话幂等。
         if (sid == sessionId && foregroundStarted && !micSwitch) {
             resolveSwitch(sid, true)
+            // 即使已前台也重新确认一次，避免「上次 start 未走到 onControlServiceStarted」时
+            // 把控制端会话卡在 Preparing。
+            if (!manager().onControlServiceStarted(sid)) {
+                stopSelf()
+            }
             return START_NOT_STICKY
         }
         sessionId = sid
+        startedSessionId = sid
 
         return try {
             startForeground(NOTIFICATION_ID, buildNotification(requestedMic), foregroundType(requestedMic))
@@ -161,8 +169,9 @@ class ControlSessionService : Service() {
     }
 
     override fun onDestroy() {
-        val sid = sessionId
+        val sid = startedSessionId ?: sessionId
         sessionId = null
+        startedSessionId = null
         foregroundStarted = false
         microphoneActive = false
         if (sid != null) {
@@ -174,7 +183,7 @@ class ControlSessionService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        sessionId?.let { coordinator().onServiceGone(it, "task_removed") }
+        (startedSessionId ?: sessionId)?.let { coordinator().onServiceGone(it, "task_removed") }
         super.onTaskRemoved(rootIntent)
     }
 

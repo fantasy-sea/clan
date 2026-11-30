@@ -15,23 +15,33 @@ import com.fantaysea.clan.data.repository.DeviceRegistration
 import com.fantaysea.clan.data.repository.ExpiredPairingCodeException
 import com.fantaysea.clan.data.repository.InvalidPairingCodeException
 import com.fantaysea.clan.data.repository.RealClanRepository
+import com.fantaysea.clan.data.repository.RemoteEvent
 import com.fantaysea.clan.data.ws.WsFailure
 import com.fantaysea.clan.data.ws.WsFrame
 import com.fantaysea.clan.data.ws.WsState
 import com.fantaysea.clan.data.ws.WebSocketClient
 import java.time.Instant
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.double
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -386,6 +396,98 @@ class RealClanRepositoryTest {
     }
 
     @Test
+    fun `session connected is acked after it is applied`() = runBlocking {
+        val repository = initializedRepository()
+        // 事件早于本地会话记录时，仓库会 REST 补齐会话与对端绑定。
+        server.enqueue(jsonResponse(sessionEnvelope("session_1", "dev_self", "dev_peer", "CONNECTED")))
+        server.enqueue(jsonResponse(dataEnvelope(bindingJson("dev_peer"))))
+        val ready = async(start = CoroutineStart.UNDISPATCHED) {
+            repository.events.first { it is RemoteEvent.RealtimeReady }
+        }
+        realtime.emit(
+            WsFrame(
+                type = "AUTH_SUCCESS",
+                payload = buildJsonObject { put("signalAck", true) },
+            ),
+        )
+        ready.await()
+
+        val requestId = "session_evt_session_1_SESSION_CONNECTED_dev_self"
+        realtime.emit(
+            WsFrame(
+                type = "SESSION_CONNECTED",
+                sessionId = "session_1",
+                requestId = requestId,
+                payload = buildJsonObject { put("connectedAt", "2026-09-13T02:03:04Z") },
+            ),
+        )
+
+        withTimeout(2_000) {
+            while (realtime.sent.none { it.contains("SIGNAL_ACK") }) delay(10)
+        }
+        assertEquals(SessionStatus.CONNECTED, repository.activeSession.value?.info?.status)
+        assertTrue(realtime.sent.any { it.contains("SIGNAL_ACK") && it.contains(requestId) })
+    }
+
+    @Test
+    fun `session events are not acked when server does not advertise signal ack`() = runBlocking {
+        val repository = initializedRepository()
+        val ready = async(start = CoroutineStart.UNDISPATCHED) {
+            repository.events.first { it is RemoteEvent.RealtimeReady }
+        }
+        // 旧服务端不声明 signalAck：客户端不得发送会话 ACK，避免收到 UNSUPPORTED_MESSAGE。
+        realtime.emit(WsFrame(type = "AUTH_SUCCESS"))
+        ready.await()
+
+        val presence = async(start = CoroutineStart.UNDISPATCHED) {
+            repository.events.first { it is RemoteEvent.DevicePresence }
+        }
+        realtime.emit(
+            WsFrame(
+                type = "SESSION_ENDED",
+                sessionId = "session_1",
+                requestId = "session_evt_session_1_SESSION_ENDED_dev_self",
+            ),
+        )
+        realtime.emit(
+            WsFrame(
+                type = "DEVICE_ONLINE",
+                payload = buildJsonObject { put("deviceId", "dev_peer") },
+            ),
+        )
+        presence.await()
+
+        assertFalse(realtime.sent.any { it.contains("SIGNAL_ACK") })
+    }
+
+    @Test
+    fun `replayed session started does not downgrade a connected session`() = runBlocking {
+        val repository = initializedRepository()
+        server.enqueue(jsonResponse(sessionEnvelope("session_1", "dev_self", "dev_peer", "REQUESTING")))
+        repository.sendControlRequest(peer("dev_peer"))
+
+        realtime.emit(WsFrame(type = "SESSION_CONNECTED", sessionId = "session_1"))
+        withTimeout(2_000) {
+            repository.activeSession.first { it?.info?.status == SessionStatus.CONNECTED }
+        }
+
+        // 同一 collector 按序处理：收到 presence 时，前面的迟到 SESSION_STARTED 已应用。
+        val presence = async(start = CoroutineStart.UNDISPATCHED) {
+            repository.events.first { it is RemoteEvent.DevicePresence }
+        }
+        realtime.emit(WsFrame(type = "SESSION_STARTED", sessionId = "session_1"))
+        realtime.emit(
+            WsFrame(
+                type = "DEVICE_ONLINE",
+                payload = buildJsonObject { put("deviceId", "dev_peer") },
+            ),
+        )
+        presence.await()
+
+        assertEquals(SessionStatus.CONNECTED, repository.activeSession.value?.info?.status)
+    }
+
+    @Test
     fun `endSession clears active session and tolerates already ended`() = runBlocking {
         val repository = initializedRepository()
         server.enqueue(jsonResponse(sessionEnvelope("session_1", "dev_self", "dev_peer", "REQUESTING")))
@@ -641,6 +743,135 @@ class RealClanRepositoryTest {
             """{"sessionId":"$id","controllerDeviceId":"$controller","controlledDeviceId":"$controlled","status":"$status","expiresAt":"2026-09-13T02:04:04Z","createdAt":"2026-09-13T02:03:04Z","acceptedAt":null,"connectExpiresAt":"2026-09-13T02:05:04Z","connectedAt":null,"rejectedAt":null,"endedAt":null,"failedAt":null,"failureReason":null}""",
         )
 
+    @Test
+    fun `cancel clears local call even when realtime send fails`() = runBlocking {
+        val repository = repository()
+        val peer = Device("dev_peer", "妈妈的手机", "ANDROID", "Pixel 8", "16", null, null)
+        repository.startCall("session_1", peer)
+        assertNotNull(repository.activeCall.value)
+
+        realtime.sendResult = false
+        assertThrows(ClanServiceException::class.java) {
+            runBlocking { repository.cancelCall("session_1", "call_temp") }
+        }
+
+        // 回归点：发送失败不能把"正在呼叫"弹窗留在屏幕上。
+        assertNull(repository.activeCall.value)
+    }
+
+    @Test
+    fun `startCall rolls back activeCall when realtime send fails`() {
+        val repository = repository()
+        val peer = peer("dev_peer")
+        realtime.sendResult = false
+
+        assertThrows(ClanServiceException::class.java) {
+            runBlocking { repository.startCall("session_1", peer) }
+        }
+
+        assertNull(repository.activeCall.value)
+    }
+
+    @Test
+    fun `incoming reject clears outgoing call even across sequential calls`() = runBlocking {
+        val repository = repository()
+        val peer = peer("dev_peer")
+
+        // 1. 先作为被控方收到来电并拒绝
+        realtime.emit(
+            WsFrame(
+                type = "CALL_REQUEST",
+                requestId = "call_ulid_1",
+                sessionId = "session_1",
+                payload = buildJsonObject {
+                    putJsonObject("caller") {
+                        put("deviceId", "dev_peer")
+                        put("deviceName", "妈妈的手机")
+                        put("platform", "ANDROID")
+                    }
+                },
+            ),
+        )
+        withTimeout(2_000) { repository.activeCall.first { it?.callId == "call_ulid_1" } }
+        repository.respondCall("session_1", "call_ulid_1", accept = false)
+        assertNull(repository.activeCall.value)
+
+        // 2. 再作为控制方发起通话，对端拒绝（含 CALL_RINGING 与不经过 CALL_RINGING 两种路径）
+        val tempId = repository.startCall("session_1", peer)
+        assertEquals(tempId, repository.activeCall.value?.clientRequestId)
+        realtime.emit(WsFrame(type = "CALL_RINGING", requestId = "call_ulid_2", sessionId = "session_1"))
+        withTimeout(2_000) { repository.activeCall.first { it?.callId == "call_ulid_2" } }
+
+        realtime.emit(WsFrame(type = "CALL_REJECT", requestId = "call_ulid_2", sessionId = "session_1"))
+        withTimeout(2_000) { repository.activeCall.first { it == null } }
+        assertNull(repository.activeCall.value)
+
+        // 3. 即使 CALL_RINGING 尚未到达，CALL_REJECT 也应按会话+主叫兜底清掉等待弹窗
+        repository.startCall("session_1", peer)
+        assertNotNull(repository.activeCall.value)
+        realtime.emit(WsFrame(type = "CALL_REJECT", requestId = "call_ulid_3", sessionId = "session_1"))
+        withTimeout(2_000) { repository.activeCall.first { it == null } }
+        assertNull(repository.activeCall.value)
+    }
+
+    @Test
+    fun `session error clears matching outgoing call in repository`() = runBlocking {
+        val repository = repository()
+        val tempId = repository.startCall("session_1", peer("dev_peer"))
+        realtime.emit(WsFrame(type = "CALL_RINGING", requestId = "call_ulid_1", sessionId = "session_1"))
+        withTimeout(2_000) { repository.activeCall.first { it?.callId == "call_ulid_1" } }
+
+        realtime.emit(
+            WsFrame(
+                type = "ERROR",
+                requestId = tempId,
+                sessionId = "session_1",
+                payload = buildJsonObject {
+                    put("code", "CALL_BUSY")
+                    put("message", "Call busy")
+                },
+            ),
+        )
+
+        withTimeout(2_000) { repository.activeCall.first { it == null } }
+        assertNull(repository.activeCall.value)
+    }
+
+    @Test
+    fun `failed reject is queued and flushed on realtime reconnect`() = runBlocking {
+        val repository = repository()
+        realtime.emit(
+            WsFrame(
+                type = "CALL_REQUEST",
+                requestId = "call_ulid_1",
+                sessionId = "session_1",
+                payload = buildJsonObject {
+                    putJsonObject("caller") {
+                        put("deviceId", "dev_peer")
+                        put("deviceName", "妈妈的手机")
+                        put("platform", "ANDROID")
+                    }
+                },
+            ),
+        )
+        withTimeout(2_000) { repository.activeCall.first { it?.callId == "call_ulid_1" } }
+
+        realtime.sendResult = false
+        assertThrows(ClanServiceException::class.java) {
+            runBlocking { repository.respondCall("session_1", "call_ulid_1", accept = false) }
+        }
+        assertNull(repository.activeCall.value)
+        realtime.sent.clear()
+
+        realtime.sendResult = true
+        realtime.emit(WsFrame(type = "AUTH_SUCCESS"))
+        withTimeout(2_000) {
+            while (realtime.sent.none { it.contains("\"CALL_REJECT\"") && it.contains("call_ulid_1") }) {
+                kotlinx.coroutines.delay(10)
+            }
+        }
+    }
+
     private fun repository() = RealClanRepository.create(server.url("/").toString(), credentials, realtime)
 
     private suspend fun initializedRepository(
@@ -683,6 +914,7 @@ class RealClanRepositoryTest {
         var startedUrl: String? = null
         var startedToken: String? = null
         val sent = mutableListOf<String>()
+        var sendResult = true
 
         override fun start(url: String, token: String) {
             startedUrl = url
@@ -692,8 +924,13 @@ class RealClanRepositoryTest {
         override fun stop() = Unit
 
         override fun send(text: String): Boolean {
+            if (!sendResult) return false
             sent += text
             return true
+        }
+
+        suspend fun emit(frame: WsFrame) {
+            frames.emit(frame)
         }
     }
 

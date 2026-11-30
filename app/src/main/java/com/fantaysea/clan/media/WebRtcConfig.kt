@@ -160,6 +160,12 @@ object WebRtcConfig {
     /** getStats 采样周期；延迟诊断用，不宜过小以免自身成为负载。 */
     const val STATS_SAMPLE_INTERVAL_MS = 2_000L
 
+    /** 双方通过该 DataChannel 互报自身网络指标（延迟/丢包/抖动）。 */
+    const val PEER_STATS_CHANNEL_LABEL = "clan-peer-stats"
+
+    /** 超过该时间没有收到对端指标即视为失效，UI 回落到「检测中」。 */
+    const val PEER_STATS_STALE_TIMEOUT_MS = 8_000L
+
     /**
      * 控制端远端画面健康判定。
      *
@@ -172,15 +178,30 @@ object WebRtcConfig {
     /**
      * 等待对端 SDP 协商的超时时间。
      *
-     * 控制端要等被控用户接受控制并授权 MediaProjection，因此留 90 秒；
+     * 服务端 accept 后只允许 120 秒建立连接；本地必须更早收敛，否则用户会长时间
+     * 停在「连接中」。控制端 30 秒收不到 answer 即失败并给出具体原因。
      * 被控端在采集就绪后才开始计时，此时控制端的 offer 通常已经在信令缓冲区里，
-     * 20 秒收不到基本可判定对端仍是未接入 WebRTC 的旧版本。
+     * 20 秒收不到基本可判定对端未收到/未处理 offer。
      */
-    const val CONTROLLER_ANSWER_TIMEOUT_MS = 90_000L
+    const val CONTROLLER_ANSWER_TIMEOUT_MS = 30_000L
     const val CONTROLLED_OFFER_TIMEOUT_MS = 20_000L
 
-    /** 语音通话：来电超时与音频 SDP 重协商超时。 */
-    const val CALL_RING_TIMEOUT_MS = 60_000L
+    /**
+     * 媒体准备看门狗：从进入 Preparing 起，到 PeerConnection 创建完成。
+     * 覆盖「等待投屏授权 / 前台服务启动 / offer 创建」这些没有 PeerConnection 回调的阶段。
+     */
+    const val MEDIA_PREPARE_TIMEOUT_MS = 25_000L
+
+    /** SDP 已互换但 P2P 迟迟不连通（ICE 黑洞）的本地兜底。 */
+    const val MEDIA_CONNECT_TIMEOUT_MS = 30_000L
+
+    /**
+     * 语音通话：来电超时与音频 SDP 重协商超时。
+     *
+     * 振铃等待以服务端 RING_TTL(30s) 为准；这里只作信令丢失时的本地兜底，
+     * 故意留 15 秒余量让 CALL_TIMEOUT / CALL_REJECT 先到达，避免误报"对方未接听"。
+     */
+    const val CALL_RING_TIMEOUT_MS = 45_000L
     const val CALL_AUDIO_NEGOTIATION_TIMEOUT_MS = 20_000L
 
     /**

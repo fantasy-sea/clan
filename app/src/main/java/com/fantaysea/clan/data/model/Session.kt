@@ -22,6 +22,21 @@ enum class SessionStatus {
     }
 }
 
+/**
+ * 收到 SESSION_STARTED 时的单调迁移：它只表达「进入协商」。
+ * CONNECTED 与终态都不能因重放/迟到的降级事件回退，否则控制端会从「已连接」掉回「连接中」，
+ * 或被已结束会话的迟到帧复活。
+ */
+internal fun SessionStatus.applySessionStarted(): SessionStatus = when (this) {
+    SessionStatus.CONNECTED,
+    SessionStatus.REJECTED,
+    SessionStatus.ENDED,
+    SessionStatus.FAILED -> this
+
+    SessionStatus.REQUESTING,
+    SessionStatus.CONNECTING -> SessionStatus.CONNECTING
+}
+
 /** 本机在一次会话中的角色。角色属于会话，不属于设备。 */
 enum class SessionRole { CONTROLLER, CONTROLLED }
 

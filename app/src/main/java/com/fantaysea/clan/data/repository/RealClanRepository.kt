@@ -16,6 +16,7 @@ import com.fantaysea.clan.data.model.PairingCode
 import com.fantaysea.clan.data.model.SessionInfo
 import com.fantaysea.clan.data.model.SessionRole
 import com.fantaysea.clan.data.model.SessionStatus
+import com.fantaysea.clan.data.model.applySessionStarted
 import com.fantaysea.clan.data.remote.ApiEnvelope
 import com.fantaysea.clan.data.remote.BindingResponse
 import com.fantaysea.clan.data.remote.ClanApi
@@ -31,9 +32,11 @@ import com.fantaysea.clan.data.ws.WsFailure
 import com.fantaysea.clan.data.ws.WsProtocol
 import com.fantaysea.clan.data.ws.WsState
 import com.fantaysea.clan.data.ws.WebSocketClient
+import com.fantaysea.clan.media.resolveCallError
 import java.time.Instant
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
@@ -47,6 +50,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -112,6 +116,25 @@ class RealClanRepository(
     @Volatile
     private var signalAckSupported = false
 
+    /** 拒绝瞬间若 WS 暂未就绪，暂存待重连后补发，避免主叫一直等到振铃超时。 */
+    private data class PendingCallReject(
+        val sessionId: String,
+        val callId: String,
+        val frame: String,
+        val expiresAtMs: Long,
+    )
+
+    private val pendingCallRejects = ConcurrentLinkedQueue<PendingCallReject>()
+
+    /** 会话终态事件去重：WS 推送与 REST 对账可能同时发现结束，只发一次以免 UI 连续返回。 */
+    private val emittedSessionEnds = ConcurrentHashMap<String, Long>()
+
+    private fun shouldEmitSessionEnd(sessionId: String): Boolean {
+        val now = System.currentTimeMillis()
+        emittedSessionEnds.entries.removeIf { now - it.value > SESSION_END_DEDUP_TTL_MS }
+        return emittedSessionEnds.putIfAbsent(sessionId, now) == null
+    }
+
     init {
         scope.launch {
             realtime.incoming.collect { frame ->
@@ -119,23 +142,68 @@ class RealClanRepository(
                     signalAckSupported = frame.payload?.get("signalAck")?.jsonPrimitive?.booleanOrNull == true
                 }
                 val event = WsEventMapper.map(frame) ?: return@collect
-                ackSignalIfNeeded(event)
                 // 状态同步失败不能中断事件流；可见状态仍可由 REST 对账兜底。
-                runCatching { applySessionEvent(event) }
-                mutableEvents.emit(event)
+                val applied = runCatching { applySessionEvent(event) }.isSuccess
+                // 会话事件也进服务端重放缓存：必须先落地状态再 ACK，ACK 后服务端会删缓存。
+                if (applied) ackSignalIfNeeded(event, frame.requestId?.takeIf { it.isNotBlank() })
+                // SESSION_ENDED 不进服务端信令重放缓存的旧后端上仍可能重复推送；同一会话只广播一次。
+                if (event !is RemoteEvent.SessionEnded || shouldEmitSessionEnd(event.sessionId)) {
+                    mutableEvents.emit(event)
+                }
+            }
+        }
+        // 被控端离线时收不到 SESSION_ENDED，仅靠重连/前台对账会延迟退出"正在被控制"。
+        // 活动会话期间定期按 sessionId 查一次终态，建立阶段提速到 2 秒，尽快收敛两侧 UI 与通话状态。
+        scope.launch {
+            while (isActive) {
+                val status = mutableActiveSession.value?.info?.status
+                val interval = if (status == SessionStatus.CONNECTED) {
+                    SESSION_RECONCILE_INTERVAL_MS
+                } else {
+                    SESSION_RECONCILE_FAST_INTERVAL_MS
+                }
+                delay(interval)
+                if (mutableActiveSession.value != null) reconcileCurrentSession()
             }
         }
     }
 
-    /** 收到 SDP/ICE 后确认服务端缓存项；失败不影响媒体处理。 */
-    private fun ackSignalIfNeeded(event: RemoteEvent) {
+    /**
+     * 确认已处理的服务端帧，删除重放缓存项；失败不影响媒体处理。
+     *
+     * SDP/ICE/CALL_* 的 requestId 由发送方生成或服务端放在 requestId 字段；
+     * 会话事件（`session_evt_*`）只能从原始帧取 requestId，故由调用方传入 [frameRequestId]。
+     */
+    private fun ackSignalIfNeeded(event: RemoteEvent, frameRequestId: String?) {
         if (!signalAckSupported) return
-        val (sessionId, requestId) = when (event) {
-            is RemoteEvent.WebRtcOffer -> event.sessionId to event.requestId
-            is RemoteEvent.WebRtcAnswer -> event.sessionId to event.requestId
-            is RemoteEvent.IceCandidateEvent -> event.sessionId to event.requestId
-            else -> return
+        when (event) {
+            is RemoteEvent.WebRtcOffer -> sendSignalAck(event.sessionId, event.requestId)
+            is RemoteEvent.WebRtcAnswer -> sendSignalAck(event.sessionId, event.requestId)
+            is RemoteEvent.IceCandidateEvent -> sendSignalAck(event.sessionId, event.requestId)
+            // CALL_* 终态也会进服务端重放缓存；确认后删除，避免重连后再次弹出旧提示。
+            is RemoteEvent.CallAccepted -> sendSignalAck(event.sessionId, event.callId)
+            is RemoteEvent.CallRejected -> sendSignalAck(event.sessionId, event.callId)
+            is RemoteEvent.CallCancelled -> sendSignalAck(event.sessionId, event.callId)
+            is RemoteEvent.CallTimeout -> sendSignalAck(event.sessionId, event.callId)
+            is RemoteEvent.CallEnded -> sendSignalAck(event.sessionId, event.callId)
+            // 建立阶段关键帧（CONTROL_RESULT/SESSION_CONNECTED）与终态已进重放缓存；
+            // 只有 requestId 以 session_evt_ 开头时才有可删除的缓存项。
+            is RemoteEvent.SessionStarted -> ackSessionEvent(event.sessionId, frameRequestId)
+            is RemoteEvent.SessionConnected -> ackSessionEvent(event.sessionId, frameRequestId)
+            is RemoteEvent.SessionEnded -> ackSessionEvent(event.sessionId, frameRequestId)
+            is RemoteEvent.ControlResult -> ackSessionEvent(event.sessionId, frameRequestId)
+            // CONTROL_REQUEST 也进服务端重放缓存；确认后删除，避免重连后重复弹确认框。
+            is RemoteEvent.ControlRequest -> ackSessionEvent(event.sessionId, frameRequestId)
+            else -> Unit
         }
+    }
+
+    private fun ackSessionEvent(sessionId: String, requestId: String?) {
+        if (requestId.isNullOrBlank() || !requestId.startsWith(SESSION_EVENT_REQUEST_PREFIX)) return
+        sendSignalAck(sessionId, requestId)
+    }
+
+    private fun sendSignalAck(sessionId: String, requestId: String?) {
         if (requestId.isNullOrBlank()) return
         runCatching { sendRealtime(WsProtocol.signalAckMessage(sessionId, requestId)) }
             .onFailure { Log.w(TAG, "send SIGNAL_ACK failed: ${it.message}") }
@@ -538,6 +606,10 @@ class RealClanRepository(
         sendRealtime(WsProtocol.sessionConnectedMessage(sessionId))
     }
 
+    override suspend fun refreshActiveSession() {
+        reconcileCurrentSession()
+    }
+
     override suspend fun sendWebRtcOffer(sessionId: String, requestId: String, sdp: String) {
         sendRealtime(WsProtocol.webrtcOfferMessage(sessionId, requestId, sdp))
     }
@@ -552,15 +624,24 @@ class RealClanRepository(
 
     override suspend fun startCall(sessionId: String, peer: Device): String {
         val requestId = nextRequestId("call")
-        sendRealtime(WsProtocol.callRequestMessage(sessionId, requestId))
-        // 服务端回推 CALL_ACCEPT 时会用真正的 callId 替换这个临时 ID。
+        // 本端在同一会话上重新发起通话，说明上一轮呼叫已结束：此前暂存的拒绝帧已失效，
+        // 必须在发送新帧前丢弃，避免重连补发时把过期的 CALL_REJECT 发回服务端。
+        pendingCallRejects.removeIf { it.sessionId == sessionId }
+        // 先写入本地 Requesting，再发 WS 帧：避免 CALL_RINGING / CALL_REJECT / ERROR 先于赋值到达而被丢弃。
         mutableActiveCall.value = ActiveCall(
             callId = requestId,
             sessionId = sessionId,
             peer = peer,
             isInitiator = true,
             phase = CallPhase.Requesting,
+            clientRequestId = requestId,
         )
+        try {
+            sendRealtime(WsProtocol.callRequestMessage(sessionId, requestId))
+        } catch (error: Throwable) {
+            clearActiveCall(requestId)
+            throw error
+        }
         return requestId
     }
 
@@ -570,26 +651,39 @@ class RealClanRepository(
         } else {
             WsProtocol.callRejectMessage(sessionId, callId, reason)
         }
-        sendRealtime(frame)
+        // 先收敛本地弹窗，再发信令：实时连接断开时拒绝按钮仍必须立即生效。
         val current = mutableActiveCall.value
-        if (current?.callId != callId) return
+        if (current?.callId == callId) {
+            mutableActiveCall.value = if (accept) current.copy(phase = CallPhase.Negotiating) else null
+        }
         if (accept) {
-            mutableActiveCall.value = current.copy(phase = CallPhase.Negotiating)
-        } else {
-            mutableActiveCall.value = null
+            sendRealtime(frame)
+            return
+        }
+        if (!realtime.send(frame)) {
+            pendingCallRejects.removeIf { it.sessionId == sessionId }
+            pendingCallRejects.add(
+                PendingCallReject(
+                    sessionId = sessionId,
+                    callId = callId,
+                    frame = frame,
+                    expiresAtMs = System.currentTimeMillis() + PENDING_CALL_REJECT_TTL_MS,
+                ),
+            )
+            throw ClanServiceException("实时连接未就绪，已暂存拒绝指令并关闭通话界面")
         }
     }
 
     override suspend fun endCall(sessionId: String, callId: String) {
-        sendRealtime(WsProtocol.callEndMessage(sessionId, callId))
         clearActiveCall(callId)
+        sendRealtime(WsProtocol.callEndMessage(sessionId, callId))
     }
 
     override suspend fun cancelCall(sessionId: String, callId: String) {
-        sendRealtime(WsProtocol.callCancelMessage(sessionId, callId))
         // callId 在 CALL_RINGING 到达后才是服务端 ULID；若还是临时值服务端会按
         // sessionId 兜底。本地无论如何立即清掉弹窗，传 null 忽略 ID 校验。
         clearActiveCall(null)
+        sendRealtime(WsProtocol.callCancelMessage(sessionId, callId))
     }
 
     override suspend fun setCallMuted(sessionId: String, callId: String, muted: Boolean) {
@@ -630,17 +724,22 @@ class RealClanRepository(
     /** 把 P4 事件同步到 activeSession，再把事件广播给 UI。 */
     private suspend fun applySessionEvent(event: RemoteEvent) {
         when (event) {
-            is RemoteEvent.RealtimeReady -> reconcileActiveSession()
+            is RemoteEvent.RealtimeReady -> {
+                reconcileActiveSession()
+                flushPendingCallRejects()
+            }
 
             is RemoteEvent.ControlRequest -> pendingControlRequests[event.sessionId] = event.controller
 
             is RemoteEvent.SessionStarted -> {
                 val current = mutableActiveSession.value
                 if (current != null && current.info.sessionId == event.sessionId) {
+                    // 重放/迟到的 SESSION_STARTED 不得把已确认的 CONNECTED 回退成 CONNECTING。
+                    if (current.info.status == SessionStatus.CONNECTED) return
                     setActiveSession(
                         current.copy(
                             info = current.info.copy(
-                                status = SessionStatus.CONNECTING,
+                                status = current.info.status.applySessionStarted(),
                                 connectExpiresAt = event.connectExpiresAt ?: current.info.connectExpiresAt,
                             ),
                         ),
@@ -651,6 +750,8 @@ class RealClanRepository(
             }
 
             is RemoteEvent.SessionConnected -> {
+                // 已判定终态后迟到的重放帧不得复活会话（服务端缓存清理与 ACK 之间存在窗口）。
+                if (emittedSessionEnds.containsKey(event.sessionId)) return
                 val current = mutableActiveSession.value
                 if (current != null && current.info.sessionId == event.sessionId) {
                     setActiveSession(
@@ -673,10 +774,12 @@ class RealClanRepository(
                 }
                 // 服务端推送会话结束：确认终态，删除待结束记录。
                 pendingSessions.remove(event.sessionId)
+                pendingCallRejects.removeIf { it.sessionId == event.sessionId }
                 clearCallIfSession(event.sessionId)
             }
 
             is RemoteEvent.CallRequest -> {
+                pendingCallRejects.removeIf { it.sessionId == event.sessionId && it.callId == event.callId }
                 if (mutableActiveCall.value != null) return
                 mutableActiveCall.value = ActiveCall(
                     callId = event.callId,
@@ -730,6 +833,15 @@ class RealClanRepository(
                         setActiveSession(null)
                     }
                     pendingSessions.remove(event.sessionId)
+                    pendingCallRejects.removeIf { it.sessionId == event.sessionId }
+                    clearCallIfSession(event.sessionId)
+                }
+            }
+
+            is RemoteEvent.SessionError -> {
+                val current = mutableActiveCall.value
+                if (current != null && resolveCallError(event, current).shouldConclude) {
+                    mutableActiveCall.value = null
                 }
             }
 
@@ -737,12 +849,23 @@ class RealClanRepository(
         }
     }
 
-    private fun clearCallIfSession(sessionId: String) {
-        if (mutableActiveCall.value?.sessionId == sessionId) mutableActiveCall.value = null
+    private fun flushPendingCallRejects() {
+        val now = System.currentTimeMillis()
+        val iterator = pendingCallRejects.iterator()
+        while (iterator.hasNext()) {
+            val pending = iterator.next()
+            if (pending.expiresAtMs <= now) {
+                iterator.remove()
+                continue
+            }
+            if (realtime.send(pending.frame)) {
+                iterator.remove()
+            }
+        }
     }
 
-    private fun finishRemoteCall(callId: String) {
-        if (mutableActiveCall.value?.callId == callId) mutableActiveCall.value = null
+    private fun clearCallIfSession(sessionId: String) {
+        if (mutableActiveCall.value?.sessionId == sessionId) mutableActiveCall.value = null
     }
 
     /**
@@ -766,24 +889,41 @@ class RealClanRepository(
      * 补发上次进程遗留的 endSession。
      */
     private suspend fun reconcileActiveSession() {
-        val current = mutableActiveSession.value
-        if (current != null) {
-            val response = runCatching {
-                safeApiCall { api.getSession(authorization(), current.info.sessionId) }.requireData()
-            }.getOrNull()
-            if (response != null) {
-                val info = response.toSessionInfo()
-                if (info.status.isActive) {
-                    setActiveSession(current.copy(info = info))
-                } else {
-                    setActiveSession(null)
-                    pendingSessions.remove(info.sessionId)
-                    clearCallIfSession(info.sessionId)
-                }
-            }
-        }
+        reconcileCurrentSession()
         // 无论有无活动会话都补发待结束队列（覆盖冷启动 activeSession==null 的盲区）。
         drainPendingEnds()
+    }
+
+    /**
+     * 按 sessionId 主动对账当前会话终态。WS 的 SESSION_ENDED 不进旧版服务端重放缓存，
+     * 一方离线/服务端重启时可能永久丢失；这里发现终态后立即广播 [RemoteEvent.SessionEnded]，
+     * 让被控端第一时间撤掉"正在被控制"横幅、停止采集并释放通话。
+     */
+    private suspend fun reconcileCurrentSession() {
+        val current = mutableActiveSession.value ?: return
+        val response = runCatching {
+            safeApiCall { api.getSession(authorization(), current.info.sessionId) }.requireData()
+        }.getOrNull() ?: return
+        val info = response.toSessionInfo()
+        if (info.status.isActive) {
+            if (info.status != current.info.status) setActiveSession(current.copy(info = info))
+            return
+        }
+        // 对账期间会话可能已被 WS 事件清掉，避免重复清理与重复广播。
+        if (mutableActiveSession.value?.info?.sessionId != info.sessionId) return
+        val emitEnded = shouldEmitSessionEnd(info.sessionId)
+        setActiveSession(null)
+        pendingSessions.remove(info.sessionId)
+        clearCallIfSession(info.sessionId)
+        if (emitEnded) {
+            mutableEvents.emit(
+                RemoteEvent.SessionEnded(
+                    sessionId = info.sessionId,
+                    reason = info.failureReason ?: "ENDED",
+                    failed = info.status == SessionStatus.FAILED,
+                ),
+            )
+        }
     }
 
     /**
@@ -990,6 +1130,17 @@ class RealClanRepository(
         /** 待结束队列：超过 24 小时或重试 5 次后丢弃，依赖服务端超时兜底。 */
         private const val MAX_PENDING_AGE_MS = 24L * 60 * 60 * 1000
         private const val MAX_END_ATTEMPTS = 5
+
+        /** 活动会话终态对账间隔；相对服务端 30 秒离线宽限属于近实时收敛。 */
+        private const val SESSION_RECONCILE_INTERVAL_MS = 5_000L
+
+        /** 建立阶段（REQUESTING/CONNECTING）加速对账，覆盖 SESSION_CONNECTED 丢失的窗口。 */
+        private const val SESSION_RECONCILE_FAST_INTERVAL_MS = 2_000L
+        private const val SESSION_END_DEDUP_TTL_MS = 10 * 60 * 1_000L
+        private const val PENDING_CALL_REJECT_TTL_MS = 30_000L
+
+        /** 建立阶段/终态会话事件的服务端重放 requestId 前缀；用于区分无可确认缓存的普通帧。 */
+        private const val SESSION_EVENT_REQUEST_PREFIX = "session_evt_"
 
         private const val SUCCESS = 0
         private const val INTERNAL_ERROR = 50001

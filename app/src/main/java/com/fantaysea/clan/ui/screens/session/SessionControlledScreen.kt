@@ -69,8 +69,10 @@ import com.fantaysea.clan.data.model.SessionStatus
 import com.fantaysea.clan.data.repository.ClanRepository
 import com.fantaysea.clan.data.repository.RemoteEvent
 import com.fantaysea.clan.media.CallAudioState
+import com.fantaysea.clan.media.PeerNetworkStats
 import com.fantaysea.clan.media.WebRtcStartResult
 import com.fantaysea.clan.media.WebRtcState
+import com.fantaysea.clan.media.WebRtcStatsProbe
 import com.fantaysea.clan.service.AccessibilityControlExecutor
 import com.fantaysea.clan.service.ClanAccessibilityService
 import com.fantaysea.clan.service.ControlExecutionResult
@@ -110,6 +112,8 @@ fun SessionControlledScreen(peer: Device) {
     val accessibilityRunning by ClanAccessibilityService.running.collectAsState()
     val call by callManager.callState.collectAsState()
     val callAudio by callManager.audioState.collectAsState()
+    val stats by webRtc.statsSnapshot.collectAsState()
+    val peerStats by webRtc.peerStats.collectAsState()
 
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -122,13 +126,11 @@ fun SessionControlledScreen(peer: Device) {
     var lastCommandStatus by remember { mutableStateOf<String?>(null) }
     var lastNotifiedFailure by remember(sessionId) { mutableStateOf<String?>(null) }
     var consentDialogVisible by rememberSaveable(sessionId) { mutableStateOf(false) }
-    var consentAttempted by rememberSaveable(sessionId) { mutableStateOf(false) }
 
     val consentLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         screenCapture.onConsent(result.resultCode, result.data)
-        consentAttempted = true
         consentDialogVisible = false
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             sessionId?.let { webRtc.startControlled(it) }
@@ -157,11 +159,15 @@ fun SessionControlledScreen(peer: Device) {
         }
         when (webRtc.startControlled(sid)) {
             WebRtcStartResult.NEEDS_CAPTURE_CONSENT -> {
-                if (!consentAttempted) consentDialogVisible = true
+                // 不再按「尝试过」静默跳过：没有可用令牌就必须让用户重新授权，
+                // 否则会话会停在 Preparing，直到控制端 30 秒/服务端 120 秒超时。
+                consentDialogVisible = true
             }
 
             WebRtcStartResult.STARTED,
-            WebRtcStartResult.ALREADY_STARTED -> Unit
+            WebRtcStartResult.ALREADY_STARTED -> {
+                consentDialogVisible = false
+            }
 
             WebRtcStartResult.UNAVAILABLE -> scope.launch {
                 snackbarHostState.showSnackbar("当前无法启动屏幕共享")
@@ -349,11 +355,19 @@ fun SessionControlledScreen(peer: Device) {
         }
     }
 
+    LaunchedEffect(call != null) {
+        if (call != null) showCallConfirm = false
+    }
+
     val mediaStatusText = when (val state = mediaState) {
         WebRtcState.Idle -> "等待画面连接"
         WebRtcState.Preparing -> "正在准备屏幕采集…"
         WebRtcState.Negotiating -> "正在建立画面连接…"
-        WebRtcState.Connected -> "画面发送中"
+        // 媒体先连通、服务端尚未确认时，避免与「正在建立控制连接…」横幅互相矛盾。
+        WebRtcState.Connected ->
+            if (session.info.status == SessionStatus.CONNECTED) "画面发送中"
+            else "画面已连通 · 等待控制端确认"
+
         WebRtcState.Reconnecting -> "画面重连中…"
         is WebRtcState.Failed -> "画面连接失败：${state.reason}"
     }
@@ -371,8 +385,8 @@ fun SessionControlledScreen(peer: Device) {
         ) {
             Spacer(modifier = Modifier.height(32.dp))
 
-            // 被控制横幅(红色脉冲)
-            PulsingBanner(controllerName = peer.deviceName)
+            // 被控制横幅：CONNECTING 阶段为琥珀色「正在建立」，CONNECTED 后才是红色脉冲。
+            PulsingBanner(controllerName = peer.deviceName, status = session.info.status)
 
             Spacer(modifier = Modifier.height(20.dp))
             PermissionCard(localPermissions)
@@ -395,7 +409,7 @@ fun SessionControlledScreen(peer: Device) {
             }
             Spacer(modifier = Modifier.height(20.dp))
             Text(
-                text = "屏幕共享中",
+                text = controlledTitle(session.info.status),
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
             )
@@ -407,6 +421,17 @@ fun SessionControlledScreen(peer: Device) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
+
+            // 网络指标：仅在媒体连通后展示；不含帧率（帧率由控制端接收侧观测）。
+            if (mediaState is WebRtcState.Connected) {
+                Spacer(modifier = Modifier.height(10.dp))
+                ConnectionStatsRow(
+                    self = stats,
+                    peer = peerStats,
+                    showFps = false,
+                    onDarkChrome = false,
+                )
+            }
 
             lastCommand?.let { command ->
                 Spacer(modifier = Modifier.height(16.dp))
@@ -492,7 +517,7 @@ fun SessionControlledScreen(peer: Device) {
     if (showCallConfirm) {
         AlertDialog(
             onDismissRequest = { showCallConfirm = false },
-            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.Inherit),
             title = { Text("发起语音通话") },
             text = { Text("确定向「${peer.deviceName}」发起语音通话吗？") },
             confirmButton = {
@@ -510,7 +535,7 @@ fun SessionControlledScreen(peer: Device) {
     if (showStopConfirm) {
         AlertDialog(
             onDismissRequest = { showStopConfirm = false },
-            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.Inherit),
             title = { Text("停止共享") },
             text = { Text("确定停止共享屏幕并结束本次远程控制吗？") },
             confirmButton = {
@@ -537,14 +562,12 @@ fun SessionControlledScreen(peer: Device) {
             confirmButton = {
                 TextButton(onClick = {
                     consentDialogVisible = false
-                    consentAttempted = true
                     consentLauncher.launch(screenCapture.createCaptureIntent())
                 }) { Text("授权并开始") }
             },
             dismissButton = {
                 TextButton(onClick = {
                     consentDialogVisible = false
-                    consentAttempted = true
                     scope.launch {
                         sessionId?.let { sid -> termination.end(sid, "consent_cancelled") }
                         navigator.back()
@@ -605,16 +628,27 @@ private fun describeCommand(command: ControlCommand): String = when (command) {
 private fun Double.toPercent(): String = "${(this * 100).toInt()}%"
 
 @Composable
-private fun PulsingBanner(controllerName: String) {
+private fun PulsingBanner(controllerName: String, status: SessionStatus) {
+    val tone = controlledBannerTone(status)
+    // 动画始终创建，仅 ACTIVE 时取动画值：避免条件调用 Composable，同时让建立阶段保持静态。
     val transition = rememberInfiniteTransition(label = "pulse")
-    val alpha by transition.animateFloat(
+    val animatedAlpha by transition.animateFloat(
         0.55f, 1f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "pulseAlpha",
     )
+    val alpha = if (tone == ControlledBannerTone.ACTIVE) animatedAlpha else 1f
+    val container = when (tone) {
+        ControlledBannerTone.ACTIVE -> MaterialTheme.colorScheme.error
+        ControlledBannerTone.PENDING -> Color(0xFFFFB74D)
+    }
+    val contentColor = when (tone) {
+        ControlledBannerTone.ACTIVE -> Color.White
+        ControlledBannerTone.PENDING -> Color(0xFF3E2723)
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .background(MaterialTheme.colorScheme.error.copy(alpha = alpha))
+            .background(container.copy(alpha = alpha))
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -622,14 +656,14 @@ private fun PulsingBanner(controllerName: String) {
             modifier = Modifier
                 .size(10.dp)
                 .clip(CircleShape)
-                .background(Color.White),
+                .background(contentColor),
         )
         Spacer(modifier = Modifier.width(10.dp))
         Text(
-            text = "正在被「${controllerName}」控制",
+            text = controlledBannerText(controllerName, status),
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
-            color = Color.White,
+            color = contentColor,
         )
     }
 }

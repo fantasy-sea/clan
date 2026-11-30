@@ -71,10 +71,12 @@ import com.fantaysea.clan.data.model.SessionRole
 import com.fantaysea.clan.data.model.SessionStatus
 import com.fantaysea.clan.data.repository.RemoteEvent
 import com.fantaysea.clan.media.CallAudioState
+import com.fantaysea.clan.media.PeerNetworkStats
 import com.fantaysea.clan.media.RemoteVideoSize
 import com.fantaysea.clan.media.RemoteVideoState
 import com.fantaysea.clan.media.WebRtcStartResult
 import com.fantaysea.clan.media.WebRtcState
+import com.fantaysea.clan.media.WebRtcStatsProbe
 import com.fantaysea.clan.ui.components.CallControlButtons
 import com.fantaysea.clan.ui.components.CallPulseDot
 import com.fantaysea.clan.ui.components.CallRequestDialog
@@ -122,6 +124,8 @@ fun SessionControlScreen(peer: Device) {
     val remoteVideoState by webRtc.remoteVideoState.collectAsState()
     val call by callManager.callState.collectAsState()
     val callAudio by callManager.audioState.collectAsState()
+    val stats by webRtc.statsSnapshot.collectAsState()
+    val peerStats by webRtc.peerStats.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -286,6 +290,8 @@ fun SessionControlScreen(peer: Device) {
             endConfirmVisible = showEndConfirm,
             call = call,
             callAudio = callAudio,
+            stats = stats,
+            peerStats = peerStats,
         ),
         snackbarHostState = snackbarHostState,
         video = { modifier -> RemoteVideoSurface(manager = webRtc, modifier = modifier) },
@@ -313,6 +319,25 @@ fun SessionControlScreen(peer: Device) {
 }
 
 /**
+ * 控制端顶部状态条的语义阶段。
+ *
+ * 单独抽成枚举而不是直接拼接文案：阶段判定与文案映射分离后可在无 Compose 环境下单测，
+ * 也避免「媒体已连通但会话未确认」被误折叠成「连接中…」。
+ */
+internal enum class ControlStatusPhase {
+    CALL_ACTIVE,
+    CALL_DIALING,
+    CALL_RINGING,
+    MEDIA_FAILED,
+    MEDIA_RECONNECTING,
+    READY,
+    VIDEO_STALLED,
+    AWAITING_SESSION_CONFIRM,
+    SESSION_READY_NO_VIDEO,
+    CONNECTING,
+}
+
+/**
  * 控制端界面渲染所需的全部状态。
  *
  * 只包含可展示/可交互的数据，不包含媒体管理器或仓库引用，便于构造任意状态做预览。
@@ -330,10 +355,16 @@ internal data class ControlSessionUiState(
     val endConfirmVisible: Boolean = false,
     val call: ActiveCall? = null,
     val callAudio: CallAudioState = CallAudioState.Idle,
+    val stats: WebRtcStatsProbe.StatsSnapshot = WebRtcStatsProbe.StatsSnapshot(),
+    val peerStats: PeerNetworkStats? = null,
 ) {
+    /** PeerConnection 已连通（首帧可能尚未到达）。 */
+    val mediaConnected: Boolean
+        get() = mediaState is WebRtcState.Connected
+
     /** WebRTC 已连通、已收到首帧，并且最近仍在持续收帧。 */
     val videoReady: Boolean
-        get() = mediaState is WebRtcState.Connected &&
+        get() = mediaConnected &&
                 remoteVideoState == RemoteVideoState.Streaming &&
                 remoteVideoSize != null
 
@@ -345,6 +376,21 @@ internal data class ControlSessionUiState(
      */
     val canControl: Boolean
         get() = connected && videoReady && (call == null || call.inCall)
+
+    /** 顶部状态条阶段；判定顺序与操作门控保持一致。 */
+    val statusPhase: ControlStatusPhase
+        get() = when {
+            call?.inCall == true -> ControlStatusPhase.CALL_ACTIVE
+            call?.isRinging == true && call.isInitiator -> ControlStatusPhase.CALL_DIALING
+            call?.isRinging == true -> ControlStatusPhase.CALL_RINGING
+            mediaState is WebRtcState.Failed -> ControlStatusPhase.MEDIA_FAILED
+            mediaState is WebRtcState.Reconnecting -> ControlStatusPhase.MEDIA_RECONNECTING
+            canControl -> ControlStatusPhase.READY
+            connected && remoteVideoState == RemoteVideoState.Stalled -> ControlStatusPhase.VIDEO_STALLED
+            mediaConnected && !connected -> ControlStatusPhase.AWAITING_SESSION_CONFIRM
+            connected -> ControlStatusPhase.SESSION_READY_NO_VIDEO
+            else -> ControlStatusPhase.CONNECTING
+        }
 }
 
 /**
@@ -409,24 +455,30 @@ internal fun ControlSessionScreenContent(
                             fontWeight = FontWeight.SemiBold,
                             color = Color.White,
                         )
-                        val statusText = when {
-                            topCall != null && topCall.inCall -> "语音通话中 · 可远程操作"
-                            topCall != null && topCall.isRinging ->
-                                if (topCall.isInitiator) "正在呼叫… · 远程操作已暂停" else "来电中 · 远程操作已暂停"
+                        val statusText = when (state.statusPhase) {
+                            ControlStatusPhase.CALL_ACTIVE -> "语音通话中 · 可远程操作"
+                            ControlStatusPhase.CALL_DIALING -> "正在呼叫… · 远程操作已暂停"
+                            ControlStatusPhase.CALL_RINGING -> "来电中 · 远程操作已暂停"
+                            ControlStatusPhase.MEDIA_FAILED -> "媒体连接失败"
+                            ControlStatusPhase.MEDIA_RECONNECTING -> "画面重连中…"
+                            ControlStatusPhase.READY -> "画面正常 · 可远程操作"
+                            ControlStatusPhase.VIDEO_STALLED -> "画面中断 · 操作暂停"
+                            ControlStatusPhase.AWAITING_SESSION_CONFIRM ->
+                                if (state.videoReady) "画面已连通 · 正在同步会话状态…"
+                                else "画面已连通 · 等待会话确认…"
 
-                            state.mediaState is WebRtcState.Failed -> "媒体连接失败"
-                            state.mediaState is WebRtcState.Reconnecting -> "画面重连中…"
-                            canControl -> "画面正常 · 可远程操作"
-                            state.connected && state.remoteVideoState == RemoteVideoState.Stalled ->
-                                "画面中断 · 操作暂停"
-
-                            state.connected -> "已连接 · 等待画面"
-                            else -> "连接中…"
+                            ControlStatusPhase.SESSION_READY_NO_VIDEO -> "已连接 · 等待画面"
+                            ControlStatusPhase.CONNECTING -> "连接中…"
+                        }
+                        val statusAccent = when (state.statusPhase) {
+                            ControlStatusPhase.READY -> Color(0xFF81C784)
+                            ControlStatusPhase.AWAITING_SESSION_CONFIRM -> Color(0xFF4FC3F7)
+                            else -> Color(0xFFFFB74D)
                         }
                         Text(
                             text = statusText,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (canControl) Color(0xFF81C784) else Color(0xFFFFB74D),
+                            color = statusAccent,
                         )
                     }
                     Text(
@@ -447,6 +499,18 @@ internal fun ControlSessionScreenContent(
                             Text("结束", color = Color(0xFFFF6B6B))
                         }
                     }
+                }
+                // 网络指标：仅在媒体连通后展示，重连/失败期间隐藏，避免展示过期数值。
+                if (state.mediaConnected) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    ConnectionStatsRow(
+                        self = state.stats,
+                        peer = state.peerStats,
+                        showFps = true,
+                        onDarkChrome = true,
+                        // 10dp 状态圆点 + 10dp 间距，与设备名列左对齐。
+                        modifier = Modifier.padding(start = 20.dp),
+                    )
                 }
                 // 通话控制行：静音 / 挂断 / 结束停靠在顶部，不再悬浮于镜像之上
                 if (topCall != null && topCall.inCall) {

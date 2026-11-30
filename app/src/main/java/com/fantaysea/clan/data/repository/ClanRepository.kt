@@ -124,6 +124,14 @@ interface ClanRepository {
     /** WebRTC 连通后由 [com.fantaysea.clan.media.WebRtcManager] 发送；服务端幂等。 */
     suspend fun sendSessionConnected(sessionId: String)
 
+    /**
+     * 立即按当前 sessionId 与服务端对账一次。
+     *
+     * 用于媒体刚连通、需要尽快确认 CONNECTED 的时机，避免只靠周期轮询。
+     * 默认空实现：无持久化/无对账能力的测试替身无需处理。
+     */
+    suspend fun refreshActiveSession() {}
+
     // WebRTC 信令；媒体层接入后由 WebRtcManager 调用。
     suspend fun sendWebRtcOffer(sessionId: String, requestId: String, sdp: String)
     suspend fun sendWebRtcAnswer(sessionId: String, requestId: String, sdp: String)

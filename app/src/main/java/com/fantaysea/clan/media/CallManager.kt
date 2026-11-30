@@ -8,6 +8,7 @@ import com.fantaysea.clan.data.model.Device
 import com.fantaysea.clan.data.repository.ClanRepository
 import com.fantaysea.clan.data.repository.RemoteEvent
 import com.fantaysea.clan.data.ws.WsState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,6 +25,18 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /**
+ * 只可能在「发起通话」阶段由服务端返回的错误码。
+ *
+ * 这里刻意用白名单而不是 `CALL_` 前缀：`CALL_NOT_IN_PROGRESS` 表示「该通话已结束」，
+ * 可能是上一次通话的迟到帧或重放帧，不能让它把刚发起的新通话收敛掉。
+ * 白名单内的错误码只会由 CALL_REQUEST 产生，因此按 sessionId + 主叫身份匹配是安全的。
+ */
+private val CALL_ESTABLISHING_ERROR_CODES = setOf(
+    "CALL_BUSY",
+    "CALL_NOT_ALLOWED",
+)
+
+/**
  * 把服务端 ERROR 帧解析为「是否需要收敛通话 + 提示文案」。
  *
  * 关键不变量：任何与当前通话关联的 ERROR 都必须返回 shouldConclude=true，
@@ -38,7 +51,17 @@ internal fun resolveCallError(
     if (event.sessionId != null && event.sessionId != call.sessionId) {
         return CallManager.CallErrorResolution(shouldConclude = false)
     }
-    if (event.requestId != null && event.requestId != call.callId) {
+    val matchesRequestId = event.requestId == null ||
+        event.requestId == call.callId ||
+        (call.clientRequestId != null && event.requestId == call.clientRequestId)
+    // 主叫仍在 Requesting 时 CALL_RINGING 可能尚未到达，本地 callId 还是临时值，
+    // 而服务端 ERROR 已带服务端 ULID（或被网关改写过的 ID）：
+    // 对发起阶段才可能出现的错误码按 sessionId + 主叫身份兜底，避免等待弹窗卡死。
+    val matchesEstablishingCall = !matchesRequestId &&
+        call.isInitiator &&
+        call.phase == CallPhase.Requesting &&
+        event.code in CALL_ESTABLISHING_ERROR_CODES
+    if (!matchesRequestId && !matchesEstablishingCall) {
         return CallManager.CallErrorResolution(shouldConclude = false)
     }
 
@@ -59,6 +82,37 @@ internal fun resolveCallError(
         // 兜底：任何未知错误码也要收敛状态并给出提示，杜绝弹窗卡死。
         CallManager.CallErrorResolution(shouldConclude = true, message = "通话失败，请稍后重试", unknownCode = true)
     }
+}
+
+/**
+ * 判断通话终态事件（Reject/Cancel/Timeout/Ended/Error）是否属于当前通话。
+ *
+ * 仓库在发出事件之前已经清掉了 [repository.activeCall]，因此这里必须同时接受
+ * [current] 与 [tracked] 两个快照：
+ * - [current] 非空：正常路径，按 callId 精确匹配；
+ * - [current] 为空、[tracked] 非空：终态事件已先被仓库消费，用进程内上次通话快照兜底，
+ *   否则 CallManager 会提前 return，既不释放唤醒锁/音频，也不提示"对方拒绝通话"。
+ *
+ * 主叫方在 CALL_RINGING 到达前只有本地临时 callId，此时用 sessionId + 呼叫方身份兜底；
+ * 被叫方(callId 精确匹配)不走这条兜底，避免串到同一会话的下一次通话。
+ */
+internal fun isTerminalCallEventFor(
+    eventCallId: String,
+    eventSessionId: String,
+    current: ActiveCall?,
+    tracked: ActiveCall?,
+): Boolean = matchesTerminalCall(eventCallId, eventSessionId, current) ||
+    matchesTerminalCall(eventCallId, eventSessionId, tracked)
+
+private fun matchesTerminalCall(
+    eventCallId: String,
+    eventSessionId: String,
+    call: ActiveCall?,
+): Boolean {
+    if (call == null || call.sessionId != eventSessionId) return false
+    if (call.callId == eventCallId || call.clientRequestId == eventCallId) return true
+    return call.isInitiator &&
+        (call.phase == CallPhase.Requesting || call.phase == CallPhase.Ringing)
 }
 
 /**
@@ -142,6 +196,17 @@ class CallManager(
     private var mutedByFocus = false
     private var activeSessionId: String? = null
 
+    /**
+     * 最近一次通话的进程内快照。仓库先清状态再发事件，终态处理必须靠它匹配，
+     * 否则拒绝/取消/超时事件会被当作"无关事件"丢弃，留下弹窗与媒体资源。
+     */
+    @Volatile
+    private var trackedCall: ActiveCall? = null
+
+    private fun rememberCall() {
+        repository.activeCall.value?.let { trackedCall = it }
+    }
+
     init {
         observeEvents()
         observeAudioState()
@@ -156,6 +221,12 @@ class CallManager(
         }
         activeSessionId = sessionId
         repository.startCall(sessionId, peer)
+        val active = repository.activeCall.value
+        if (active == null || active.sessionId != sessionId) {
+            // 发起瞬间已收到终态/错误并收敛，不再补开计时器与唤醒锁。
+            return@withLock
+        }
+        trackedCall = active
         startWakeLock()
         scheduleRingTimeout(sessionId)
     }
@@ -165,19 +236,33 @@ class CallManager(
         val call = repository.activeCall.value ?: return@withLock
         if (call.isInitiator) return@withLock
         if (!accept) {
-            repository.respondCall(call.sessionId, call.callId, false, reason)
+            // 先收敛本地状态再发信令：即使实时连接已断，拒绝按钮也必须立刻关闭弹窗。
+            runCatching { repository.respondCall(call.sessionId, call.callId, false, reason) }
+                .onFailure { prompt("拒绝通话失败，已关闭通话界面") }
             clearTimers()
+            releaseLocal()
+            trackedCall = null
             return@withLock
         }
         activeSessionId = call.sessionId
         if (!webRtc.prepareAudioForCall(call.sessionId) || !audioRoute.start()) {
             audioRoute.stop()
-            repository.respondCall(call.sessionId, call.callId, false, "MIC_UNAVAILABLE")
+            runCatching { repository.respondCall(call.sessionId, call.callId, false, "MIC_UNAVAILABLE") }
             clearTimers()
+            releaseLocal()
+            trackedCall = null
             prompt("无法使用麦克风，通话未接通")
             return@withLock
         }
-        repository.respondCall(call.sessionId, call.callId, true)
+        runCatching { repository.respondCall(call.sessionId, call.callId, true) }
+            .onFailure {
+                releaseLocal()
+                repository.clearActiveCall(null)
+                trackedCall = null
+                prompt("接听失败，请重试")
+                return@withLock
+            }
+        trackedCall = repository.activeCall.value ?: trackedCall
         startWakeLock()
         scheduleNegotiationTimeout(call.callId, call.sessionId)
         // 控制端接听时，必须由控制端作为 WebRTC Offer 方主动发起音频重协商
@@ -188,13 +273,19 @@ class CallManager(
 
     /** 挂断（通话中）或取消（尚未接通）。 */
     suspend fun hangUp() = actionLock.withLock {
-        val call = repository.activeCall.value ?: return@withLock
-        if (call.phase == CallPhase.Requesting || call.phase == CallPhase.Ringing) {
-            repository.cancelCall(call.sessionId, call.callId)
-        } else {
-            repository.endCall(call.sessionId, call.callId)
-        }
+        val call = repository.activeCall.value ?: trackedCall ?: return@withLock
+        // 无论信令是否发送成功，本地弹窗必须先关闭；否则"取消"按钮会失效，
+        // 用户只能等本地兜底超时，期间还可能被误判为对端不在线。
+        runCatching {
+            if (call.phase == CallPhase.Requesting || call.phase == CallPhase.Ringing) {
+                repository.cancelCall(call.sessionId, call.callId)
+            } else {
+                repository.endCall(call.sessionId, call.callId)
+            }
+        }.onFailure { prompt("结束通话失败，已关闭通话界面") }
         releaseLocal()
+        repository.clearActiveCall(null)
+        trackedCall = null
     }
 
     /** 静音/取消静音；状态同步信令由 repository 发送。 */
@@ -237,74 +328,92 @@ class CallManager(
     private fun observeEvents() {
         scope.launch {
             repository.events.collect { event ->
-                when (event) {
-                    is RemoteEvent.CallRequest -> {
-                        activeSessionId = event.sessionId
-                        prompt("${event.caller.deviceName} 请求语音通话")
-                    }
-
-                    is RemoteEvent.CallAccepted -> {
-                        val call = repository.activeCall.value
-                        if (call == null || !call.isInitiator || call.sessionId != event.sessionId) return@collect
-                        activeSessionId = event.sessionId
-                        ringJob?.cancel()
-                        ringJob = null
-                        if (!webRtc.prepareAudioForCall(call.sessionId) || !audioRoute.start()) {
-                            audioRoute.stop()
-                            repository.endCall(call.sessionId, event.callId)
-                            releaseLocal()
-                            prompt("无法使用麦克风，通话未接通")
-                            return@collect
+                try {
+                    when (event) {
+                        is RemoteEvent.CallRequest -> {
+                            activeSessionId = event.sessionId
+                            rememberCall()
+                            prompt("${event.caller.deviceName} 请求语音通话")
                         }
-                        scheduleNegotiationTimeout(event.callId, event.sessionId)
-                        // 仅当本端是控制端时才发起 Audio Offer；受控端等待控制端发来的 Offer
-                        if (webRtc.isController(event.sessionId)) {
-                            webRtc.createAudioOffer(event.sessionId)
+
+                        is RemoteEvent.CallAccepted -> {
+                            rememberCall()
+                            val call = repository.activeCall.value
+                            if (call == null || !call.isInitiator || call.sessionId != event.sessionId) return@collect
+                            activeSessionId = event.sessionId
+                            ringJob?.cancel()
+                            ringJob = null
+                            if (!webRtc.prepareAudioForCall(call.sessionId) || !audioRoute.start()) {
+                                audioRoute.stop()
+                                runCatching { repository.endCall(call.sessionId, event.callId) }
+                                    .onFailure { Log.w(TAG, "endCall after mic failure failed: ${it.message}") }
+                                repository.clearActiveCall(null)
+                                trackedCall = null
+                                releaseLocal()
+                                prompt("无法使用麦克风，通话未接通")
+                                return@collect
+                            }
+                            scheduleNegotiationTimeout(event.callId, event.sessionId)
+                            // 仅当本端是控制端时才发起 Audio Offer；受控端等待控制端发来的 Offer
+                            if (webRtc.isController(event.sessionId)) {
+                                webRtc.createAudioOffer(event.sessionId)
+                            }
                         }
-                    }
 
-                    is RemoteEvent.CallRinging -> Unit
-
-                    is RemoteEvent.CallRejected -> {
-                        val message = if (event.reason == "MIC_PERMISSION_DENIED" || event.reason == "MIC_UNAVAILABLE") {
-                            "对方没有可用的麦克风权限"
-                        } else {
-                            "对方拒绝通话"
+                        is RemoteEvent.CallRinging -> {
+                            // 主叫的 callId 在此处从本地临时值换成服务端 ULID；
+                            // 必须同步更新 trackedCall，否则终态事件（ULID）无法与快照匹配。
+                            rememberCall()
                         }
-                        finishRemoteCall(event.callId, event.sessionId, message)
-                    }
 
-                    is RemoteEvent.CallCancelled ->
-                        finishRemoteCall(event.callId, event.sessionId, "对方已取消通话")
-
-                    is RemoteEvent.CallTimeout ->
-                        finishRemoteCall(event.callId, event.sessionId, "对方未接听")
-
-                    is RemoteEvent.CallEnded -> {
-                        val reason = when (event.reason) {
-                            "RING_TIMEOUT" -> "对方未接听"
-                            "ENDED_BY_DEVICE", "DEVICE_OFFLINE", "SERVER_RESTART" -> "通话已结束"
-                            else -> "通话已结束"
+                        is RemoteEvent.CallRejected -> {
+                            val message = if (event.reason == "MIC_PERMISSION_DENIED" || event.reason == "MIC_UNAVAILABLE") {
+                                "对方没有可用的麦克风权限"
+                            } else {
+                                "对方拒绝通话"
+                            }
+                            finishRemoteCall(event.callId, event.sessionId, message)
                         }
-                        finishRemoteCall(event.callId, event.sessionId, reason)
-                    }
 
-                    is RemoteEvent.CallMuteChanged -> {
-                        webRtc.setRemoteMuted(event.muted)
-                        prompt(if (event.muted) "对方已静音" else "对方已取消静音")
-                    }
+                        is RemoteEvent.CallCancelled ->
+                            finishRemoteCall(event.callId, event.sessionId, "对方已取消通话")
 
-                    is RemoteEvent.SessionError -> handleError(event)
+                        is RemoteEvent.CallTimeout ->
+                            finishRemoteCall(event.callId, event.sessionId, "对方未接听")
 
-                    is RemoteEvent.SessionEnded -> {
-                        val currentCall = repository.activeCall.value
-                        if (currentCall?.sessionId == event.sessionId || activeSessionId == event.sessionId) {
-                            releaseLocal()
-                            prompt("会话已结束，通话中断")
+                        is RemoteEvent.CallEnded -> {
+                            val reason = when (event.reason) {
+                                "RING_TIMEOUT" -> "对方未接听"
+                                "ENDED_BY_DEVICE", "DEVICE_OFFLINE", "SERVER_RESTART" -> "通话已结束"
+                                else -> "通话已结束"
+                            }
+                            finishRemoteCall(event.callId, event.sessionId, reason)
                         }
-                    }
 
-                    else -> Unit
+                        is RemoteEvent.CallMuteChanged -> {
+                            rememberCall()
+                            webRtc.setRemoteMuted(event.muted)
+                            prompt(if (event.muted) "对方已静音" else "对方已取消静音")
+                        }
+
+                        is RemoteEvent.SessionError -> handleError(event)
+
+                        is RemoteEvent.SessionEnded -> {
+                            val currentCall = repository.activeCall.value ?: trackedCall
+                            if (currentCall?.sessionId == event.sessionId || activeSessionId == event.sessionId) {
+                                releaseLocal()
+                                repository.clearActiveCall(null)
+                                trackedCall = null
+                                prompt("会话已结束，通话中断")
+                            }
+                        }
+
+                        else -> Unit
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    Log.w(TAG, "handle call event failed: ${error.message}")
                 }
             }
         }
@@ -342,7 +451,8 @@ class CallManager(
                         val call = repository.activeCall.value
                         if (call != null && call.inCall && !call.localMuted) {
                             mutedByFocus = true
-                            repository.setCallMuted(call.sessionId, call.callId, true)
+                            runCatching { repository.setCallMuted(call.sessionId, call.callId, true) }
+                                .onFailure { Log.w(TAG, "mute on focus transient loss failed: ${it.message}") }
                         }
                     }
 
@@ -355,7 +465,8 @@ class CallManager(
                         val call = repository.activeCall.value
                         if (mutedByFocus && call != null && call.inCall) {
                             mutedByFocus = false
-                            repository.setCallMuted(call.sessionId, call.callId, false)
+                            runCatching { repository.setCallMuted(call.sessionId, call.callId, false) }
+                                .onFailure { Log.w(TAG, "unmute on focus granted failed: ${it.message}") }
                         }
                     }
 
@@ -363,7 +474,8 @@ class CallManager(
                         val call = repository.activeCall.value ?: return@collect
                         if (call.inCall && !call.localMuted) {
                             mutedByFocus = true
-                            repository.setCallMuted(call.sessionId, call.callId, true)
+                            runCatching { repository.setCallMuted(call.sessionId, call.callId, true) }
+                                .onFailure { Log.w(TAG, "mute on focus loss failed: ${it.message}") }
                         }
                         // 不立即挂断：部分 ROM 在切后台瞬间短暂夺走焦点，随后会归还。
                         focusLostJob?.cancel()
@@ -377,9 +489,13 @@ class CallManager(
                             try {
                                 val current = repository.activeCall.value ?: return@launch
                                 if (audioRoute.focusState.value != CallAudioFocus.LOST) return@launch
-                                if (current.inCall) repository.endCall(current.sessionId, current.callId)
+                                if (current.inCall) {
+                                    runCatching { repository.endCall(current.sessionId, current.callId) }
+                                        .onFailure { Log.w(TAG, "endCall on focus loss failed: ${it.message}") }
+                                }
                                 releaseLocal()
                                 repository.clearActiveCall(current.callId)
+                                trackedCall = null
                                 prompt("系统占用音频，通话已结束")
                             } finally {
                                 actionLock.unlock()
@@ -395,16 +511,18 @@ class CallManager(
     }
 
     private suspend fun handleError(event: RemoteEvent.SessionError) {
-        val call = repository.activeCall.value ?: return
+        val call = repository.activeCall.value ?: trackedCall ?: return
         val resolution = resolveCallError(event, call)
         if (!resolution.shouldConclude) return
         if (resolution.unknownCode) {
             Log.w(TAG, "Unhandled call error: code=${event.code}, message=${event.message}")
         }
         // 与 finishRemoteCall / scheduleRingTimeout 同一收敛范式：清资源 + 清状态 + 提示。
-        // 关键：必须清掉 activeCall，否则 Requesting 阶段的弹窗会一直卡到 60 秒超时。
+        // 关键：必须清掉 activeCall 与本进程的 trackedCall，否则 Requesting 阶段的弹窗会卡住，
+        // 且后续终态事件会被误当作仍在通话处理。
         releaseLocal()
-        repository.clearActiveCall(call.callId)
+        repository.clearActiveCall(null)
+        trackedCall = null
         prompt(resolution.message)
     }
 
@@ -416,29 +534,32 @@ class CallManager(
     )
 
     private fun finishRemoteCall(callId: String, sessionId: String, message: String) {
-        val call = repository.activeCall.value
-        // callId 匹配（CALL_RINGING 后），或 sessionId 匹配且发起方还在 Requesting
-        // 阶段（CALL_RINGING 还未到达，activeCall 仍持有临时 ID）。
-        val matches = call != null && (
-            call.callId == callId ||
-            (call.sessionId == sessionId && call.isInitiator &&
-                call.phase == CallPhase.Requesting)
-        )
-        if (!matches) return
+        val current = repository.activeCall.value
+        if (!isTerminalCallEventFor(callId, sessionId, current, trackedCall)) return
         releaseLocal()
         // 传 null：无论 callId 是临时值还是 ULID，都强制清掉。
         repository.clearActiveCall(null)
+        trackedCall = null
         prompt(message)
     }
 
+    /**
+     * 本地兜底只比服务端的 RING_TTL 晚 15 秒：正常情况下终态事件先到达并取消本定时器；
+     * 只有信令确实丢失时才由本端收敛，同时主动 cancel 让服务端也立即释放 RINGING 状态，
+     * 避免随后再发起通话被 CALL_BUSY 拒绝。
+     */
     private fun scheduleRingTimeout(sessionId: String) {
         ringJob?.cancel()
         ringJob = scope.launch {
             delay(WebRtcConfig.CALL_RING_TIMEOUT_MS)
-            val call = repository.activeCall.value ?: return@launch
-            if (call.sessionId != sessionId || call.phase != CallPhase.Requesting) return@launch
+            val call = repository.activeCall.value ?: trackedCall ?: return@launch
+            if (call.sessionId != sessionId || !call.isInitiator ||
+                call.phase != CallPhase.Requesting
+            ) return@launch
             releaseLocal()
-            repository.clearActiveCall(call.callId)
+            repository.clearActiveCall(null)
+            trackedCall = null
+            runCatching { repository.cancelCall(sessionId, call.callId) }
             prompt("对方未接听")
         }
     }

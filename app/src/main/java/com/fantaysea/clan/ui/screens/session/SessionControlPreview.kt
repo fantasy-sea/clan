@@ -21,9 +21,11 @@ import com.fantaysea.clan.data.model.ActiveCall
 import com.fantaysea.clan.data.model.CallPhase
 import com.fantaysea.clan.data.model.Device
 import com.fantaysea.clan.data.repository.RemoteEvent
+import com.fantaysea.clan.media.PeerNetworkStats
 import com.fantaysea.clan.media.RemoteVideoSize
 import com.fantaysea.clan.media.RemoteVideoState
 import com.fantaysea.clan.media.WebRtcState
+import com.fantaysea.clan.media.WebRtcStatsProbe
 import com.fantaysea.clan.ui.icons.ClanIcons
 import com.fantaysea.clan.ui.theme.ClanTheme
 
@@ -45,6 +47,19 @@ private val previewPeer = Device(
 )
 
 private val previewVideoSize = RemoteVideoSize(width = 1080, height = 2400)
+
+private val previewStats = WebRtcStatsProbe.StatsSnapshot(
+    fps = 30.0,
+    rttMs = 42.0,
+    jitterMs = 6.0,
+    fractionLost = 0.0,
+)
+
+private val previewPeerStats = PeerNetworkStats(
+    rttMs = 65.0,
+    jitterMs = 12.0,
+    lossFraction = 0.02,
+)
 
 private val previewPermissions = RemoteEvent.PermissionStatus(
     sessionId = "session_preview",
@@ -112,6 +127,22 @@ private fun ControlSessionConnectingPreview() {
     )
 }
 
+@Preview(name = "画面已连通 · 等待会话确认", group = "画面状态", showSystemUi = true)
+@Composable
+private fun ControlSessionAwaitingConfirmPreview() {
+    PreviewFrame(
+        ControlSessionUiState(
+            peer = previewPeer,
+            connected = false,
+            mediaState = WebRtcState.Connected,
+            remoteVideoState = RemoteVideoState.Streaming,
+            remoteVideoSize = previewVideoSize,
+            permissionStatus = previewPermissions,
+            seconds = 3,
+        )
+    )
+}
+
 @Preview(name = "等待首帧", group = "画面状态", showSystemUi = true)
 @Composable
 private fun ControlSessionWaitingFirstFramePreview() {
@@ -137,6 +168,47 @@ private fun ControlSessionConnectedPreview() {
             remoteVideoSize = previewVideoSize,
             permissionStatus = previewPermissions,
             seconds = 125,
+            stats = previewStats,
+            peerStats = previewPeerStats,
+        )
+    )
+}
+
+@Preview(name = "网络较差", group = "画面状态", showSystemUi = true)
+@Composable
+private fun ControlSessionPoorNetworkPreview() {
+    PreviewFrame(
+        ControlSessionUiState(
+            peer = previewPeer,
+            connected = true,
+            mediaState = WebRtcState.Connected,
+            remoteVideoState = RemoteVideoState.Streaming,
+            remoteVideoSize = previewVideoSize,
+            permissionStatus = previewPermissions,
+            seconds = 156,
+            stats = WebRtcStatsProbe.StatsSnapshot(
+                fps = 18.0,
+                rttMs = 320.0,
+                jitterMs = 55.0,
+                fractionLost = 0.07,
+            ),
+            peerStats = PeerNetworkStats(rttMs = 410.0, jitterMs = 90.0, lossFraction = 0.09),
+        )
+    )
+}
+
+@Preview(name = "对方指标检测中", group = "画面状态", showSystemUi = true)
+@Composable
+private fun ControlSessionPeerStatsPendingPreview() {
+    PreviewFrame(
+        ControlSessionUiState(
+            peer = previewPeer,
+            connected = true,
+            mediaState = WebRtcState.Connected,
+            remoteVideoState = RemoteVideoState.Streaming,
+            remoteVideoSize = previewVideoSize,
+            permissionStatus = previewPermissions,
+            seconds = 12,
         )
     )
 }
@@ -223,6 +295,8 @@ private fun ControlSessionInCallPreview() {
             seconds = 346,
             callSeconds = 84,
             call = previewCall,
+            stats = previewStats,
+            peerStats = previewPeerStats,
         )
     )
 }

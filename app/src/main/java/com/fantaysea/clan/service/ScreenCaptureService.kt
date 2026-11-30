@@ -85,6 +85,8 @@ class ScreenCaptureService : Service() {
     }
 
     private var sessionId: String? = null
+    /** 本实例 startForeground 成功时对应的会话；onDestroy 必须上报它，不能用可能已被新 start 覆盖的 [sessionId]。 */
+    private var startedSessionId: String? = null
     private var foregroundStarted = false
     private var microphoneActive = false
 
@@ -128,9 +130,15 @@ class ScreenCaptureService : Service() {
 
         if (sessionId == activeSessionId && foregroundStarted && !micSwitch) {
             resolveSwitch(activeSessionId, true)
+            // 即使本实例已在为同一会话前台，也要让 manager 幂等确认媒体已创建；
+            // 直接 return 会在「上次 start 未走到 onCaptureServiceStarted」时把会话卡在 Preparing。
+            if (!manager().onCaptureServiceStarted(activeSessionId)) {
+                stopSelf()
+            }
             return START_NOT_STICKY
         }
         sessionId = activeSessionId
+        startedSessionId = activeSessionId
 
         return try {
             startForeground(NOTIFICATION_ID, buildNotification(requestedMic), foregroundType(requestedMic))
@@ -161,8 +169,9 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onDestroy() {
-        val activeSessionId = sessionId
+        val activeSessionId = startedSessionId ?: sessionId
         sessionId = null
+        startedSessionId = null
         foregroundStarted = false
         microphoneActive = false
         if (activeSessionId != null) {
@@ -174,7 +183,7 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        sessionId?.let { coordinator().onServiceGone(it, "task_removed") }
+        (startedSessionId ?: sessionId)?.let { coordinator().onServiceGone(it, "task_removed") }
         super.onTaskRemoved(rootIntent)
     }
 

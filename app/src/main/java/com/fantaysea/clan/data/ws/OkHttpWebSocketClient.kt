@@ -59,6 +59,13 @@ class OkHttpWebSocketClient(
     private var heartbeatJob: Job? = null
     private var webSocket: WebSocket? = null
 
+    /** 最近一次收到 PONG 的时间；用于识别「socket 没关但对端已不可达」的半开连接。 */
+    private val lastPongAt = java.util.concurrent.atomic.AtomicLong(0L)
+
+    /** 服务端限流时给出的 retryAfter；下一次重连至少等这么久。 */
+    @Volatile
+    private var authRetryAfterMs = 0L
+
     override fun start(url: String, deviceToken: String) {
         synchronized(lock) {
             if (currentUrl == url && currentToken == deviceToken && connectionJob?.isActive == true) return
@@ -69,6 +76,7 @@ class OkHttpWebSocketClient(
             webSocket = null
             currentUrl = url
             currentToken = deviceToken
+            authRetryAfterMs = 0L
             _failure.value = null
             _state.value = WsState.Connecting
             Log.i(TAG, "connecting to $url")
@@ -128,6 +136,7 @@ class OkHttpWebSocketClient(
                             "AUTH_SUCCESS" -> {
                                 Log.i(TAG, "AUTH_SUCCESS")
                                 _failure.value = null
+                                lastPongAt.set(System.currentTimeMillis())
                                 _state.value = WsState.Connected
                                 _incoming.tryEmit(frame)
                                 authResult.complete(true)
@@ -141,13 +150,17 @@ class OkHttpWebSocketClient(
                                 val message = runCatching {
                                     frame.payload?.get("message")?.jsonPrimitive?.contentOrNull
                                 }.getOrNull()
-                                Log.w(TAG, "AUTH_FAILED code=$code")
+                                val retryAfter = runCatching {
+                                    frame.payload?.get("retryAfter")?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+                                }.getOrNull()
+                                Log.w(TAG, "AUTH_FAILED code=$code retryAfter=$retryAfter")
+                                authRetryAfterMs = retryAfter?.times(1_000L) ?: 0L
                                 _failure.value = WsFailure.AuthRejected(code, message)
                                 authResult.complete(false)
                                 webSocket.close(AUTH_REJECTED_CLOSE_CODE, "authentication failed")
                             }
 
-                            "PONG" -> Unit
+                            "PONG" -> lastPongAt.set(System.currentTimeMillis())
                             else -> _incoming.tryEmit(frame)
                         }
                     }
@@ -180,9 +193,9 @@ class OkHttpWebSocketClient(
                 socket.cancel()
                 synchronized(lock) { if (webSocket === socket) webSocket = null }
                 val failure = _failure.value
-                if (failure is WsFailure.AuthRejected) {
-                    // 令牌失效/被限流：继续重连只会无限刷服务端，停在这里等上层处理。
-                    Log.w(TAG, "authentication rejected, stop reconnecting")
+                if (failure is WsFailure.AuthRejected && failure.code == FATAL_AUTH_CODE) {
+                    // 令牌失效重试多少次都不会成功：停在这里等上层重新注册。
+                    Log.w(TAG, "authentication rejected (fatal code), stop reconnecting")
                     _state.value = WsState.Disconnected
                     return
                 }
@@ -192,9 +205,12 @@ class OkHttpWebSocketClient(
                     Log.w(TAG, "timed out waiting for AUTH_SUCCESS")
                     _failure.value = WsFailure.Transport("等待 AUTH_SUCCESS 超时")
                 }
+                // 限流/内部错误属于可恢复失败：按服务端 retryAfter 或退避重试。
                 _state.value = WsState.Reconnecting
                 attempt += 1
-                delay(backoffMillis(attempt).milliseconds)
+                val delayMs = maxOf(backoffMillis(attempt), authRetryAfterMs)
+                authRetryAfterMs = 0L
+                delay(delayMs.milliseconds)
                 continue
             }
 
@@ -214,10 +230,23 @@ class OkHttpWebSocketClient(
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch {
             var sequence = 0
+            var missingPongs = 0
             while (isActive) {
-                delay(HEARTBEAT_INTERVAL_MS.milliseconds)
+                val pongMark = lastPongAt.get()
                 if (!socket.send(WsProtocol.pingMessage("ping-${++sequence}"))) break
+                delay(HEARTBEAT_INTERVAL_MS.milliseconds)
+                if (lastPongAt.get() == pongMark) {
+                    missingPongs++
+                    if (missingPongs >= PONG_MISS_LIMIT) {
+                        Log.w(TAG, "no PONG for $missingPongs heartbeat cycles, reconnecting")
+                        break
+                    }
+                } else {
+                    missingPongs = 0
+                }
             }
+            // 心跳失败或对端无响应（半开连接）：主动断开，触发 connectionLoop 重连。
+            runCatching { socket.cancel() }
         }
     }
 
@@ -237,9 +266,13 @@ class OkHttpWebSocketClient(
         private const val TAG = "ClanWs"
         private const val AUTH_TIMEOUT_MS = 5_000L
         private const val HEARTBEAT_INTERVAL_MS = 20_000L
+        /** 连续两个心跳周期收不到 PONG 就视为半开连接并重连（约 40 秒）。 */
+        private const val PONG_MISS_LIMIT = 2
         private const val RECONNECT_STEP_MS = 3_000L
         private const val RECONNECT_MAX_MS = 30_000L
         private const val AUTH_REJECTED_CLOSE_CODE = 1008
+        /** 设备令牌失效：重试无意义；限流(40005)/内部错误则继续退避重连。 */
+        private const val FATAL_AUTH_CODE = 40002
 
         private fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)

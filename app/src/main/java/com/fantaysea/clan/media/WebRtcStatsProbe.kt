@@ -14,6 +14,7 @@ import org.webrtc.PeerConnection
 import org.webrtc.RTCStats
 import org.webrtc.RTCStatsCollectorCallback
 import org.webrtc.RTCStatsReport
+import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * 周期性采集 WebRTC getStats 的延迟观测点，用于区分瓶颈位于采集/编码、网络还是解码/渲染。
@@ -71,7 +72,7 @@ class WebRtcStatsProbe(
      * 采样上限 [MAX_INTERVAL_SAMPLES]，超出后丢弃首半，避免无界增长。
      */
     fun recordFrameInterval(intervalMs: Long) {
-        if (intervalMs <= 0 || intervalMs > 10_000) return
+        if (intervalMs !in 1..10_000) return
         synchronized(frameIntervalsMs) {
             if (frameIntervalsMs.size >= MAX_INTERVAL_SAMPLES) {
                 frameIntervalsMs.subList(0, MAX_INTERVAL_SAMPLES / 2).clear()
@@ -90,17 +91,15 @@ class WebRtcStatsProbe(
             while (isActive) {
                 val pc = pcProvider()
                 if (pc == null) {
-                    delay(WebRtcConfig.STATS_SAMPLE_INTERVAL_MS)
+                    delay(WebRtcConfig.STATS_SAMPLE_INTERVAL_MS.milliseconds)
                     continue
                 }
                 runCatching {
-                    pc.getStats(object : RTCStatsCollectorCallback {
-                        override fun onStatsDelivered(report: RTCStatsReport) {
-                            val snap = parse(report)
-                            _snapshot.value = snap
-                            Log.i(TAG, format(snap))
-                        }
-                    })
+                    pc.getStats { report ->
+                        val snap = parse(report)
+                        _snapshot.value = snap
+                        Log.i(TAG, format(snap))
+                    }
                 }.onFailure { error ->
                     // getStats 偶发失败不应中断会话；限流日志避免刷屏。
                     if (lastGetStatsErrorAtMs == 0L ||
@@ -110,7 +109,7 @@ class WebRtcStatsProbe(
                         Log.w(TAG, "getStats failed: ${error.message}")
                     }
                 }
-                delay(WebRtcConfig.STATS_SAMPLE_INTERVAL_MS)
+                delay(WebRtcConfig.STATS_SAMPLE_INTERVAL_MS.milliseconds)
             }
         }
     }
@@ -359,7 +358,8 @@ class WebRtcStatsProbe(
             append(" totalDec=").append(fmtSec(s.totalDecodeSec, l))
             append(" totalEnc=").append(fmtSec(s.totalEncodeSec, l))
             append(" encFrames=").append(s.framesEncoded?.toString() ?: "-")
-            append(" sentKB=").append(s.bytesSent?.let { String.format(l, "%.0f", it / 1024.0) } ?: "-")
+            append(" sentKB=").append(s.bytesSent?.let { String.format(l, "%.0f", it / 1024.0) }
+                ?: "-")
             append(" frameP50=").append(s.frameIntervalP50Ms?.toString() ?: "-")
             append("ms frameP95=").append(s.frameIntervalP95Ms?.toString() ?: "-").append("ms")
             // 两个关键维护延迟：jbd=接收侧缓冲，sendQ=发送侧排队。
