@@ -78,6 +78,7 @@ import com.fantaysea.clan.service.ClanAccessibilityService
 import com.fantaysea.clan.service.ControlExecutionResult
 import com.fantaysea.clan.ui.components.CallRequestDialog
 import com.fantaysea.clan.ui.components.DockedCallStrip
+import com.fantaysea.clan.ui.components.LatestSnackbarController
 import com.fantaysea.clan.ui.components.rememberMicrophonePermission
 import com.fantaysea.clan.ui.icons.ClanIcons
 import kotlinx.coroutines.delay
@@ -117,6 +118,9 @@ fun SessionControlledScreen(peer: Device) {
 
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val snackbar = remember(snackbarHostState, scope) {
+        LatestSnackbarController(snackbarHostState, scope)
+    }
     val lifecycleOwner = LocalLifecycleOwner.current
     var showCallConfirm by remember { mutableStateOf(false) }
     var showStopConfirm by remember { mutableStateOf(false) }
@@ -256,12 +260,10 @@ fun SessionControlledScreen(peer: Device) {
                             is ControlExecutionResult.Failure -> "执行失败：${result.reason}"
                         }
                         if (result is ControlExecutionResult.Failure) {
-                            // 相同原因只提示一次；独立协程展示，避免 Snackbar 的展示时长拖慢结果回传。
+                            // 相同原因只提示一次；立即展示，避免 Snackbar 队列阻塞通话提示。
                             if (lastNotifiedFailure != result.reason) {
                                 lastNotifiedFailure = result.reason
-                                scope.launch {
-                                    snackbarHostState.showSnackbar("远程操作失败：${result.reason}")
-                                }
+                                snackbar.show("远程操作失败：${result.reason}")
                             }
                         } else {
                             lastNotifiedFailure = null
@@ -276,16 +278,14 @@ fun SessionControlledScreen(peer: Device) {
                                     reason = (result as? ControlExecutionResult.Failure)?.reason,
                                 )
                             }.onFailure {
-                                scope.launch {
-                                    snackbarHostState.showSnackbar(it.message ?: "回传指令结果失败")
-                                }
+                                snackbar.show(it.message ?: "回传指令结果失败")
                             }
                         }
                     }
                 }
 
                 is RemoteEvent.SessionError -> if (event.sessionId == sid) {
-                    scope.launch { snackbarHostState.showSnackbar(event.message) }
+                    snackbar.show(event.message)
                 }
 
                 else -> Unit
@@ -294,7 +294,7 @@ fun SessionControlledScreen(peer: Device) {
     }
 
     LaunchedEffect(Unit) {
-        callManager.messages.collect { message -> snackbarHostState.showSnackbar(message) }
+        callManager.messages.collect { message -> snackbar.show(message) }
     }
 
     val requestMicForStart = rememberMicrophonePermission(
@@ -303,18 +303,18 @@ fun SessionControlledScreen(peer: Device) {
             if (sid != null && callManager.callState.value == null) {
                 scope.launch {
                     runCatching { callManager.startCall(sid, peer) }
-                        .onFailure { snackbarHostState.showSnackbar(it.message ?: "发起通话失败") }
+                        .onFailure { snackbar.show(it.message ?: "发起通话失败") }
                 }
             }
         },
-        onDenied = { scope.launch { snackbarHostState.showSnackbar("需要麦克风权限才能通话") } },
+        onDenied = { snackbar.show("需要麦克风权限才能通话") },
     )
     val requestMicForAccept = rememberMicrophonePermission(
         onGranted = { scope.launch { callManager.respond(accept = true) } },
         onDenied = {
             scope.launch {
                 callManager.respond(accept = false, reason = "MIC_PERMISSION_DENIED")
-                snackbarHostState.showSnackbar("需要麦克风权限才能接听")
+                snackbar.show("需要麦克风权限才能接听")
             }
         },
     )

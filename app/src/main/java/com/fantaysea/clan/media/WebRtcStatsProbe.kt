@@ -1,5 +1,6 @@
 package com.fantaysea.clan.media
 
+import android.os.SystemClock
 import android.util.Log
 import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
@@ -34,8 +35,10 @@ import kotlin.time.Duration.Companion.milliseconds
  * - outbound-rtp：framesEncoded、totalEncodeTime、bytesSent、totalPacketSendDelay/packetsSent
  *   （**发送队列平均排队时间**）、retransmittedPacketsSent、qpSum/qpSum 均值、
  *   availableOutgoingBitrate（带宽估计）、targetBitrate（目标码率）、qualityLimitationReason
- *   （质量受限原因：none/bandwidth/cpu）、frameWidth/Height（发送侧分辨率，用于观察降级）
- * - codec：mimeType（实际视频编码，native so 无 codecName 字段）、hardware、powerEfficientEncoder
+ *   （质量受限原因：none/bandwidth/cpu）、frameWidth/Height（发送侧分辨率，用于观察降级）；
+ *   另由 framesEncoded 相邻差分求出 outFps（发送帧率，供自适应画质阶梯使用）
+ * - codec：mimeType（实际视频编码，native so 无 codecName 字段）、hardware、powerEfficientEncoder；
+ *   优先按 outbound-rtp.codecId 关联发送编码器，避免与接收侧 codec 混淆
  * - remote-inbound-rtp：roundTripTime、fractionLost、jitter
  * - candidate-pair：currentRoundTripTime、state、nominated、localCandidateId/remoteCandidateId
  * - local-candidate / remote-candidate：candidateType、protocol（仅类型，不含地址）
@@ -68,6 +71,13 @@ class WebRtcStatsProbe(
     private var prevDecodeFrames: Long? = null
 
     /**
+     * 上一次采样的发送累计帧数与采样时刻，用于求发送帧率。
+     * 与 perFrameMs 的累计值一样，只在 getStats 回调线程读写。
+     */
+    private var prevOutboundFrames: Long? = null
+    private var prevOutboundAtMs: Long? = null
+
+    /**
      * 记录一次远端帧到达间隔（ms）。由 VideoSink.onFrame 调用。
      * 采样上限 [MAX_INTERVAL_SAMPLES]，超出后丢弃首半，避免无界增长。
      */
@@ -87,6 +97,9 @@ class WebRtcStatsProbe(
 
     fun start() {
         if (job?.isActive == true) return
+        // 重连后累计帧数可能已中断或重置，丢弃差分基准，避免首个采样算出错误的发送帧率。
+        prevOutboundFrames = null
+        prevOutboundAtMs = null
         job = scope.launch {
             while (isActive) {
                 val pc = pcProvider()
@@ -149,6 +162,10 @@ class WebRtcStatsProbe(
         var codecMimeType: String? = null
         var codecHardware: Boolean? = null
         var codecPowerEfficient: Boolean? = null
+        var outboundCodecId: String? = null
+        /** 兜底用的首个视频 codec；发送侧无法关联 codecId 时才使用。 */
+        var firstVideoCodec: RTCStats? = null
+        var outFps: Double? = null
         var candidateType: String? = null
         var protocol: String? = null
         var pairState: String? = null
@@ -198,6 +215,7 @@ class WebRtcStatsProbe(
                         if (isVideo(stat)) {
                             frameWidth = integral(stat, "frameWidth") ?: frameWidth
                             frameHeight = integral(stat, "frameHeight") ?: frameHeight
+                            outboundCodecId = str(stat, "codecId") ?: outboundCodecId
                         }
                         // totalPacketSendDelay 单位秒/包，即包在 pacer 发送队列中的平均排队时间。
                         val sendDelay = num(stat, "totalPacketSendDelay")
@@ -218,11 +236,9 @@ class WebRtcStatsProbe(
                     // mimeType 读取（形如 "video/H264" / "video/VP8"）。只关心视频 codec。
                     val mime = str(stat, "mimeType")
                     if (mime != null && mime.startsWith("video/", ignoreCase = true) &&
-                        codecMimeType == null
+                        firstVideoCodec == null
                     ) {
-                        codecMimeType = mime
-                        codecHardware = bool(stat, "hardware")
-                        codecPowerEfficient = bool(stat, "powerEfficientEncoder")
+                        firstVideoCodec = stat
                     }
                 }
 
@@ -245,6 +261,33 @@ class WebRtcStatsProbe(
             }
         }
 
+        // 优先按 outbound-rtp.codecId 精确关联发送编码器：同一 PC 上同时存在发送/接收
+        // 两个视频 codec stat，直接取第一个可能把接收侧（如 VP8）误报成发送编码。
+        val resolvedCodec = outboundCodecId
+            ?.let { report.statsMap[it] }
+            ?.takeIf { str(it, "mimeType")?.startsWith("video/", ignoreCase = true) == true }
+            ?: firstVideoCodec
+        if (resolvedCodec != null) {
+            codecMimeType = str(resolvedCodec, "mimeType")
+            codecHardware = bool(resolvedCodec, "hardware")
+            codecPowerEfficient = bool(resolvedCodec, "powerEfficientEncoder")
+        }
+
+        // framesEncoded 是累计值：差分 ÷ 实际采样间隔得到发送帧率。计数回退（重协商/换编码器）
+        // 或间隔异常时保持 null，避免把错误值喂给自适应阶梯。
+        val sampledAtMs = SystemClock.elapsedRealtime()
+        if (framesEncoded != null) {
+            val prevFrames = prevOutboundFrames
+            val prevAt = prevOutboundAtMs
+            if (prevFrames != null && prevAt != null && sampledAtMs > prevAt &&
+                framesEncoded >= prevFrames
+            ) {
+                outFps = (framesEncoded - prevFrames) * 1000.0 / (sampledAtMs - prevAt)
+            }
+            prevOutboundFrames = framesEncoded
+            prevOutboundAtMs = sampledAtMs
+        }
+
         // totalDecodeTime / totalEncodeTime 是累计秒数：用相邻两次采样的差值 ÷ 帧数差
         // 得到每帧耗时（ms）。只有两侧数值都有效且帧数递增时才计算，否则保持 null。
         val perFrameEncodeMs = perFrameMs(encodeMs, framesEncoded, prevEncodeSec, prevEncodeFrames)
@@ -261,6 +304,7 @@ class WebRtcStatsProbe(
             rttMs = rttMs,
             jitterMs = jitterMs,
             fps = fps,
+            outFps = outFps,
             frameWidth = frameWidth,
             frameHeight = frameHeight,
             totalDecodeSec = decodeMs,
@@ -349,6 +393,7 @@ class WebRtcStatsProbe(
             append(" rtt=").append(fmtMs(s.rttMs, l))
             append(" jitter=").append(fmtMs(s.jitterMs, l))
             append(" fps=").append(s.fps?.let { String.format(l, "%.1f", it) } ?: "-")
+            append(" outFps=").append(s.outFps?.let { String.format(l, "%.1f", it) } ?: "-")
             append(" lost=").append(
                 s.fractionLost?.let { String.format(l, "%.2f%%", it * 100) } ?: "-",
             )
@@ -414,6 +459,8 @@ class WebRtcStatsProbe(
         val rttMs: Double? = null,
         val jitterMs: Double? = null,
         val fps: Double? = null,
+        /** 发送侧实际编码帧率：framesEncoded 相邻采样差分 ÷ 采样间隔。 */
+        val outFps: Double? = null,
         val frameWidth: Long? = null,
         val frameHeight: Long? = null,
         /** inbound-rtp.totalDecodeTime：累计解码秒数（非每帧耗时）。 */

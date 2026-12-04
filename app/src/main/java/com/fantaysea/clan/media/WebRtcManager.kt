@@ -3,6 +3,7 @@ package com.fantaysea.clan.media
 import android.content.Context
 import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjection
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -135,6 +136,19 @@ class WebRtcManager(
     private val signalBuffer = WebRtcSignalBuffer()
     private val displayManager =
         appContext.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+
+    /** 模拟器判定：stats 缺 hardware 字段时作为软编兜底依据。 */
+    private val isEmulator: Boolean by lazy {
+        val fingerprint = Build.FINGERPRINT
+        val model = Build.MODEL
+        val hardware = Build.HARDWARE
+        fingerprint.startsWith("generic") ||
+            fingerprint.contains("emulator", ignoreCase = true) ||
+            model.contains("Emulator", ignoreCase = true) ||
+            model.contains("Android SDK built for", ignoreCase = true) ||
+            hardware.contains("goldfish", ignoreCase = true) ||
+            hardware.contains("ranchu", ignoreCase = true)
+    }
 
     private val _state = MutableStateFlow<WebRtcState>(WebRtcState.Idle)
     val state: StateFlow<WebRtcState> = _state.asStateFlow()
@@ -659,10 +673,15 @@ class WebRtcManager(
             ensureInitializedInternal()
             val factory = checkNotNull(peerConnectionFactory)
             val egl = checkNotNull(eglBase)
-            val (width, height) = captureSize()
             val handle = createPeer(session)
             session.peer = handle
             cancelPrepareWatchdog(session)
+            // 每个会话一个决策器：回升限额与稳定计时都按会话重置。
+            val governor = CaptureQualityGovernor()
+            handle.qualityGovernor = governor
+            handle.qualityLongSide = governor.currentLongSide
+            handle.qualityTargetFps = governor.currentTargetFps
+            val (width, height) = captureSize(governor.currentLongSide)
 
             val capturer = ScreenCapturerAndroid(
                 consent.resultData,
@@ -685,9 +704,13 @@ class WebRtcManager(
             handle.peerConnection.addTrack(videoTrack)
             // 必须在 createAnswer 前设定 codec 偏好，否则 SDP m-line 顺序已定。
             applyPreferredCodecs(handle.peerConnection, SessionRole.CONTROLLED)
-            applyLowLatencySenderParams(handle.peerConnection, videoTrack)
-            videoSource.adaptOutputFormat(width, height, WebRtcConfig.CAPTURE_FPS)
-            capturer.startCapture(width, height, WebRtcConfig.CAPTURE_FPS)
+            applyLowLatencySenderParams(
+                handle.peerConnection,
+                videoTrack,
+                maxFramerate = governor.currentTargetFps,
+            )
+            videoSource.adaptOutputFormat(width, height, governor.currentTargetFps)
+            capturer.startCapture(width, height, governor.currentTargetFps)
 
             displayManager.registerDisplayListener(displayListener, mainHandler)
             handle.displayListenerRegistered = true
@@ -1424,6 +1447,10 @@ class WebRtcManager(
                         probe.snapshot.collect { snapshot ->
                             _statsSnapshot.value = snapshot
                             sendPeerStats(handle, snapshot)
+                            if (session.role == SessionRole.CONTROLLED) {
+                                // 发送侧指标回到媒体线程再决策，保证与采集/编码参数串行。
+                                webRtcExecutor.execute { applyQualitySample(handle, snapshot) }
+                            }
                         }
                     }
                 }
@@ -1438,13 +1465,17 @@ class WebRtcManager(
                     runCatching {
                         handle.peerConnection.setBitrate(
                             WebRtcConfig.MIN_VIDEO_BITRATE_BPS,
-                            WebRtcConfig.startBitrateBps,
-                            WebRtcConfig.maxBitrateBps,
+                            WebRtcConfig.START_VIDEO_BITRATE_BPS,
+                            WebRtcConfig.MAX_VIDEO_BITRATE_BPS,
                         )
                     }
                     // 协商完成后 encodings 才真正带上 SSRC/参数，这里再下发一次确保生效。
                     handle.localVideoTrack?.let { track ->
-                        applyLowLatencySenderParams(handle.peerConnection, track)
+                        applyLowLatencySenderParams(
+                            handle.peerConnection,
+                            track,
+                            maxFramerate = handle.qualityTargetFps,
+                        )
                     }
                 }
                 reportConnected(session, handle)
@@ -1654,7 +1685,12 @@ class WebRtcManager(
      *
      * 参数下发失败不阻断建连：拿不到 sender 或 native 拒绝时只是回到默认行为。
      */
-    private fun applyLowLatencySenderParams(pc: PeerConnection, track: VideoTrack) {
+    private fun applyLowLatencySenderParams(
+        pc: PeerConnection,
+        track: VideoTrack,
+        maxFramerate: Int = WebRtcConfig.SENDER_MAX_FRAMERATE,
+        maxBitrateBps: Int = WebRtcConfig.SENDER_MAX_BITRATE_BPS,
+    ) {
         if (!WebRtcConfig.LOW_LATENCY_PROFILE) return
         runCatching {
             val sender: RtpSender = pc.senders.firstOrNull { it.track()?.id() == track.id() }
@@ -1662,25 +1698,126 @@ class WebRtcManager(
             val params = sender.parameters ?: return@runCatching
             params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
             params.encodings.firstOrNull()?.let { encoding ->
-                encoding.maxFramerate = WebRtcConfig.SENDER_MAX_FRAMERATE
-                encoding.maxBitrateBps = WebRtcConfig.senderMaxBitrateBps
+                encoding.maxFramerate = maxFramerate
+                encoding.maxBitrateBps = maxBitrateBps
             }
             val applied = sender.setParameters(params)
             Log.i(
                 TAG,
-                "low-latency sender params applied=$applied " +
-                    "maxBitrate=${WebRtcConfig.senderMaxBitrateBps} " +
-                    "maxFps=${WebRtcConfig.SENDER_MAX_FRAMERATE} " +
-                    "tier=${WebRtcConfig.QUALITY_TIER}",
+                "low-latency sender params applied=$applied maxBitrate=$maxBitrateBps " +
+                    "maxFps=$maxFramerate",
             )
         }.onFailure { error ->
             Log.w(TAG, "apply low-latency sender params failed: ${error.message}")
         }
     }
 
+    /**
+     * 把一次发送侧采样交给自适应阶梯，档位变化时同步调整采集与编码参数。
+     *
+     * 只在 [webRtcExecutor] 上调用：adaptOutputFormat 与 RtpSender 参数必须和采集生命周期串行。
+     * 首次采样没有 framesEncoded 差分（outFps 为空）时直接跳过。
+     *
+     * 拿到编码器类型后先做软/硬编分流：软编（模拟器、无硬编设备）固定 30fps + 1600 长边并
+     * 停用阶梯。软编跑不动 60fps，阶梯只会在 cpu 受限时一路降分辨率且永远无法回升。
+     */
+    private fun applyQualitySample(handle: PeerHandle, snapshot: WebRtcStatsProbe.StatsSnapshot) {
+        if (!isCurrent(handle.session) || handle.session.peer !== handle) return
+        if (handle.videoSource == null) return
+
+        if (handle.softwareEncoding == null) {
+            val hardware = snapshot.codecHardware
+            // stats 里 codec 的 hardware 字段偶发缺失，此时用模拟器特征兜底判定，
+            // 避免软编设备因为拿不到字段而继续走 60fps 阶梯。
+            val software = hardware == false || (hardware == null && isEmulator)
+            if (software || hardware == true) {
+                handle.softwareEncoding = software
+                if (software) {
+                    handle.qualityGovernor = null
+                    applyCaptureProfile(
+                        handle = handle,
+                        longSide = WebRtcConfig.SOFTWARE_ENCODE_LONG_SIDE,
+                        targetFps = WebRtcConfig.SOFTWARE_ENCODE_FPS,
+                        reason = "software-encoder",
+                        snapshot = snapshot,
+                    )
+                }
+            }
+        }
+        if (handle.softwareEncoding == true) return
+
+        val governor = handle.qualityGovernor ?: return
+        val outFps = snapshot.outFps ?: return
+        val decision = governor.onSample(
+            nowMs = SystemClock.elapsedRealtime(),
+            outFps = outFps,
+            qualityLimitationReason = snapshot.qualityLimitationReason,
+            sendQueueMs = snapshot.sendQueueMs,
+        )
+        if (decision.longSide == handle.qualityLongSide &&
+            decision.targetFps == handle.qualityTargetFps
+        ) {
+            return
+        }
+        applyCaptureProfile(
+            handle = handle,
+            longSide = decision.longSide,
+            targetFps = decision.targetFps,
+            reason = "adaptive",
+            snapshot = snapshot,
+        )
+    }
+
+    /**
+     * 应用一档采集参数：同时改采集尺寸与输出格式，帧率变化时重下发 RtpSender 参数。
+     *
+     * 必须同时调用 changeCaptureFormat：只改 adaptOutputFormat 时，提高长边仅放大已有的
+     * 采集画面，不会恢复真实清晰度。
+     */
+    private fun applyCaptureProfile(
+        handle: PeerHandle,
+        longSide: Int,
+        targetFps: Int,
+        reason: String,
+        snapshot: WebRtcStatsProbe.StatsSnapshot? = null,
+    ) {
+        val previousLongSide = handle.qualityLongSide
+        val previousFps = handle.qualityTargetFps
+        handle.qualityLongSide = longSide
+        handle.qualityTargetFps = targetFps
+        val (width, height) = captureSize(longSide)
+        handle.captureWidth = width
+        handle.captureHeight = height
+        runCatching {
+            handle.capturer?.changeCaptureFormat(width, height, targetFps)
+        }
+        runCatching {
+            handle.videoSource?.adaptOutputFormat(width, height, targetFps)
+        }
+        if (previousFps != targetFps) {
+            handle.localVideoTrack?.let { track ->
+                applyLowLatencySenderParams(
+                    handle.peerConnection,
+                    track,
+                    maxFramerate = targetFps,
+                )
+            }
+        }
+        Log.i(
+            TAG,
+            "capture profile reason=$reason longSide=$previousLongSide->$longSide " +
+                "fps=$previousFps->$targetFps size=${width}x$height" +
+                (snapshot?.let {
+                    " outFps=${it.outFps} limit=${it.qualityLimitationReason} sendQ=${it.sendQueueMs}"
+                } ?: ""),
+        )
+    }
+
     // ── 采集尺寸 ──────────────────────────────────────────────
 
-    private fun captureSize(): Pair<Int, Int> {
+    private fun captureSize(
+        longSide: Int = WebRtcConfig.DEFAULT_CAPTURE_LONG_SIDE,
+    ): Pair<Int, Int> {
         val bounds = runCatching {
             val windowManager =
                 appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -1694,10 +1831,9 @@ class WebRtcManager(
             width = metrics.widthPixels
             height = metrics.heightPixels
         }
-        val longSide = maxOf(width, height).coerceAtLeast(1)
-        val captureLongSide = WebRtcConfig.captureLongSide
-        val scale = if (longSide > captureLongSide) {
-            captureLongSide.toFloat() / longSide
+        val sourceLongSide = maxOf(width, height).coerceAtLeast(1)
+        val scale = if (sourceLongSide > longSide) {
+            longSide.toFloat() / sourceLongSide
         } else {
             1f
         }
@@ -1712,15 +1848,15 @@ class WebRtcManager(
         val session = synchronized(sessionLock) { currentSession } ?: return
         if (session.role != SessionRole.CONTROLLED) return
         val handle = session.peer ?: return
-        val (width, height) = captureSize()
+        val (width, height) = captureSize(handle.qualityLongSide)
         if (width == handle.captureWidth && height == handle.captureHeight) return
         handle.captureWidth = width
         handle.captureHeight = height
         runCatching {
-            handle.capturer?.changeCaptureFormat(width, height, WebRtcConfig.CAPTURE_FPS)
+            handle.capturer?.changeCaptureFormat(width, height, handle.qualityTargetFps)
         }
         runCatching {
-            handle.videoSource?.adaptOutputFormat(width, height, WebRtcConfig.CAPTURE_FPS)
+            handle.videoSource?.adaptOutputFormat(width, height, handle.qualityTargetFps)
         }
     }
 
@@ -1920,6 +2056,14 @@ class WebRtcManager(
         var displayListenerRegistered = false
         var captureWidth = 0
         var captureHeight = 0
+
+        /** 发送侧自适应画质阶梯；仅被控端会话创建，所有字段只在 [webRtcExecutor] 上读写。 */
+        var qualityGovernor: CaptureQualityGovernor? = null
+        var qualityLongSide = WebRtcConfig.DEFAULT_CAPTURE_LONG_SIDE
+        var qualityTargetFps = WebRtcConfig.CAPTURE_FPS
+
+        /** null=尚未拿到编码器信息；true=软件编码，固定参数且不再参与自适应阶梯。 */
+        var softwareEncoding: Boolean? = null
 
         val iceBuffer = IceCandidateBuffer()
         var remoteDescriptionReady = false

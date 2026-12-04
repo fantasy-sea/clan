@@ -37,7 +37,7 @@ UI closed loop is implemented and wired to the real backend; server-side control
 - All deps go through the version catalog `gradle/libs.versions.toml` (`libs.*`); add entries there, don't inline versions.
 - Repos are centralized in `settings.gradle.kts` (`RepositoriesMode.FAIL_ON_PROJECT_REPOS`) — never declare repositories in a module file.
 - `org.gradle.configuration-cache=true` is enabled.
-- 本地服务端地址：Debug 构建优先读 Gradle 属性 `CLAN_API_BASE_URL`，其次读 gitignored `local.properties` 的 `clan.apiBaseUrl`；最后才回退到 `app/build.gradle.kts` 里的默认地址。手机必须能访问该地址的 8080 端口；修改后重新构建安装。
+- 服务端地址：按构建类型固定在 `app/build.gradle.kts` 的 `buildTypes` 中，Debug（测试）连本地 `http://192.168.110.2:8080/`，Release（正式）连公网 `http://121.41.87.116/`；不再读取 Gradle 属性或 `local.properties`。手机必须能访问对应地址的 8080 端口；修改后重新构建安装。
 
 ## Verification
 **用户已明确要求跳过验证阶段**：改完代码不要主动跑 `compileDebugKotlin` / `assembleDebug` / `testDebugUnitTest` / `lintDebug`，直接交付改动说明即可。只有用户显式要求验证时才运行。

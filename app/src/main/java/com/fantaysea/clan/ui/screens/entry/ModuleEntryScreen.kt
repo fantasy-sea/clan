@@ -45,6 +45,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import com.fantaysea.clan.BuildConfig
 import com.fantaysea.clan.R
 import com.fantaysea.clan.core.di.LocalNavigator
 import com.fantaysea.clan.core.navigation.DeviceListDest
@@ -180,6 +181,15 @@ fun ModuleEntryScreen(
                 }
             }
             Spacer(modifier = Modifier.weight(1f))
+
+            Text(
+                text = "当前访问的服务端地址：${BuildConfig.CLAN_API_BASE_URL}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            )
             Text(
                 text = "安全加密 · 连接需双方确认",
                 style = MaterialTheme.typography.bodySmall,

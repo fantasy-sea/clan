@@ -80,6 +80,7 @@ import com.fantaysea.clan.media.WebRtcStatsProbe
 import com.fantaysea.clan.ui.components.CallControlButtons
 import com.fantaysea.clan.ui.components.CallPulseDot
 import com.fantaysea.clan.ui.components.CallRequestDialog
+import com.fantaysea.clan.ui.components.LatestSnackbarController
 import com.fantaysea.clan.ui.components.RemoteVideoSurface
 import com.fantaysea.clan.ui.components.callStatusColor
 import com.fantaysea.clan.ui.components.callStatusText
@@ -129,6 +130,9 @@ fun SessionControlScreen(peer: Device) {
 
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    val snackbar = remember(snackbarHostState, scope) {
+        LatestSnackbarController(snackbarHostState, scope)
+    }
     var showEndConfirm by remember { mutableStateOf(false) }
     var seconds by remember { mutableIntStateOf(0) }
     var callSeconds by remember { mutableIntStateOf(0) }
@@ -176,7 +180,7 @@ fun SessionControlScreen(peer: Device) {
                         val reason = event.reason ?: "被控端未执行"
                         if (lastNotifiedFailure != reason) {
                             lastNotifiedFailure = reason
-                            scope.launch { snackbarHostState.showSnackbar("操作失败：$reason") }
+                            snackbar.show("操作失败：$reason")
                         }
                     } else {
                         lastNotifiedFailure = null
@@ -184,7 +188,7 @@ fun SessionControlScreen(peer: Device) {
                 }
 
                 is RemoteEvent.SessionError -> if (event.sessionId == sid) {
-                    scope.launch { snackbarHostState.showSnackbar(event.message) }
+                    snackbar.show(event.message)
                 }
 
                 else -> Unit
@@ -193,7 +197,7 @@ fun SessionControlScreen(peer: Device) {
     }
 
     LaunchedEffect(Unit) {
-        callManager.messages.collect { message -> snackbarHostState.showSnackbar(message) }
+        callManager.messages.collect { message -> snackbar.show(message) }
     }
 
     val requestMicForStart = rememberMicrophonePermission(
@@ -202,18 +206,18 @@ fun SessionControlScreen(peer: Device) {
             if (sid != null && callManager.callState.value == null) {
                 scope.launch {
                     runCatching { callManager.startCall(sid, peer) }
-                        .onFailure { snackbarHostState.showSnackbar(it.message ?: "发起通话失败") }
+                        .onFailure { snackbar.show(it.message ?: "发起通话失败") }
                 }
             }
         },
-        onDenied = { scope.launch { snackbarHostState.showSnackbar("需要麦克风权限才能通话") } },
+        onDenied = { snackbar.show("需要麦克风权限才能通话") },
     )
     val requestMicForAccept = rememberMicrophonePermission(
         onGranted = { scope.launch { callManager.respond(accept = true) } },
         onDenied = {
             scope.launch {
                 callManager.respond(accept = false, reason = "MIC_PERMISSION_DENIED")
-                snackbarHostState.showSnackbar("需要麦克风权限才能接听")
+                snackbar.show("需要麦克风权限才能接听")
             }
         },
     )
@@ -252,7 +256,7 @@ fun SessionControlScreen(peer: Device) {
         val activeSession = repository.activeSession.value
         val currentCall = callManager.callState.value
         if (currentCall != null && currentCall.isRinging) {
-            scope.launch { snackbarHostState.showSnackbar("通话等待接听中，已暂停远程操作") }
+            snackbar.show("通话等待接听中，已暂停远程操作")
             return@sendCommand
         }
         val canSend = activeSession != null &&
@@ -263,15 +267,13 @@ fun SessionControlScreen(peer: Device) {
                 webRtc.remoteVideoState.value == RemoteVideoState.Streaming &&
                 webRtc.remoteVideoSize.value != null
         if (!canSend) {
-            scope.launch { snackbarHostState.showSnackbar("画面未就绪，暂不能操作") }
+            snackbar.show("画面未就绪，暂不能操作")
         } else {
             val sid = sessionId
             scope.launch {
                 runCatching { repository.sendControl(sid, command) }
                     .onFailure {
-                        snackbarHostState.showSnackbar(
-                            it.message ?: "发送控制指令失败"
-                        )
+                        snackbar.show(it.message ?: "发送控制指令失败")
                     }
             }
         }

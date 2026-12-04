@@ -187,6 +187,14 @@ data class PairingRequestResponse(
 @Serializable
 data class CreateSessionRequest(val targetDeviceId: String)
 
+/** 服务端会话内通话快照；用于 WS 丢帧时 REST 对账收敛。 */
+@Serializable
+data class SessionCallResponse(
+    val callId: String,
+    val status: String,
+    val reason: String? = null,
+)
+
 /** 与后端 SessionResponse 对齐；时间字段为 UTC ISO-8601。 */
 @Serializable
 data class SessionResponse(
@@ -203,4 +211,5 @@ data class SessionResponse(
     val endedAt: String? = null,
     val failedAt: String? = null,
     val failureReason: String? = null,
+    val call: SessionCallResponse? = null,
 )

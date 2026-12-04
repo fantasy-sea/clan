@@ -15,15 +15,12 @@ val localClanProps: Properties = run {
         Properties()
     }
 }
-fun localClanProperty(key: String) = providers.provider { localClanProps.getProperty(key).orEmpty() }
+fun localClanProperty(key: String) =
+    providers.provider { localClanProps.getProperty(key).orEmpty() }
 
-val configuredClanApiBaseUrl = providers.gradleProperty("CLAN_API_BASE_URL")
-    .orElse(localClanProperty("clan.apiBaseUrl"))
-    .map { it.trim() }
-    .filter { it.isNotEmpty() }
-    .map { if (it.endsWith('/')) it else "$it/" }
-val debugClanApiBaseUrl = configuredClanApiBaseUrl.orElse("http://192.168.110.2:8080/")
-val releaseClanApiBaseUrl = configuredClanApiBaseUrl.orElse("http://121.41.87.116/")
+// 服务端地址按构建类型固定：Debug（测试）连本地服务，Release（正式）连公网服务。
+val debugClanApiBaseUrl = "http://192.168.110.3:8080/"
+val releaseClanApiBaseUrl = "http://121.41.87.116/"
 
 // WebRTC ICE 配置：STUN 只负责 NAT 反射地址发现；跨运营商/对称 NAT 必须配置独立 TURN，
 // 否则双方只有 host 候选，无法建立媒体连接（信令仍正常，最终触发服务端 120s 连接超时）。
@@ -58,16 +55,24 @@ android {
 
         buildConfigField("String", "CLAN_STUN_URLS", buildConfigString(configuredStunUrls.get()))
         buildConfigField("String", "CLAN_TURN_URL", buildConfigString(configuredTurnUrl.get()))
-        buildConfigField("String", "CLAN_TURN_USERNAME", buildConfigString(configuredTurnUsername.get()))
-        buildConfigField("String", "CLAN_TURN_PASSWORD", buildConfigString(configuredTurnPassword.get()))
+        buildConfigField(
+            "String",
+            "CLAN_TURN_USERNAME",
+            buildConfigString(configuredTurnUsername.get())
+        )
+        buildConfigField(
+            "String",
+            "CLAN_TURN_PASSWORD",
+            buildConfigString(configuredTurnPassword.get())
+        )
     }
 
     buildTypes {
         debug {
-            buildConfigField("String", "CLAN_API_BASE_URL", "\"${debugClanApiBaseUrl.get()}\"")
+            buildConfigField("String", "CLAN_API_BASE_URL", buildConfigString(debugClanApiBaseUrl))
         }
         release {
-            buildConfigField("String", "CLAN_API_BASE_URL", "\"${releaseClanApiBaseUrl.get()}\"")
+            buildConfigField("String", "CLAN_API_BASE_URL", buildConfigString(releaseClanApiBaseUrl))
             optimization {
                 enable = false
             }

@@ -25,6 +25,7 @@ import com.fantaysea.clan.data.remote.DeviceResponse
 import com.fantaysea.clan.data.remote.PairingVerifyRequest
 import com.fantaysea.clan.data.remote.RegisterDeviceRequest
 import com.fantaysea.clan.data.remote.RenameDeviceRequest
+import com.fantaysea.clan.data.remote.SessionCallResponse
 import com.fantaysea.clan.data.remote.SessionResponse
 import com.fantaysea.clan.data.ws.OkHttpWebSocketClient
 import com.fantaysea.clan.data.ws.WsEventMapper
@@ -157,7 +158,8 @@ class RealClanRepository(
         scope.launch {
             while (isActive) {
                 val status = mutableActiveSession.value?.info?.status
-                val interval = if (status == SessionStatus.CONNECTED) {
+                val hasCall = mutableActiveCall.value != null
+                val interval = if (status == SessionStatus.CONNECTED && !hasCall) {
                     SESSION_RECONCILE_INTERVAL_MS
                 } else {
                     SESSION_RECONCILE_FAST_INTERVAL_MS
@@ -907,6 +909,7 @@ class RealClanRepository(
         val info = response.toSessionInfo()
         if (info.status.isActive) {
             if (info.status != current.info.status) setActiveSession(current.copy(info = info))
+            reconcileCurrentCall(info.sessionId, response.call)
             return
         }
         // 对账期间会话可能已被 WS 事件清掉，避免重复清理与重复广播。
@@ -923,6 +926,72 @@ class RealClanRepository(
                     failed = info.status == SessionStatus.FAILED,
                 ),
             )
+        }
+    }
+
+    /**
+     * 按服务端会话快照对账当前通话：当 WS 终态帧（如 CALL_REJECT/CALL_TIMEOUT）因半开或弱网丢失时，
+     * 通过每 2 秒的 REST 对账收敛本地状态并广播对应事件给 CallManager。
+     */
+    private suspend fun reconcileCurrentCall(sessionId: String, serverCall: SessionCallResponse?) {
+        val currentCall = mutableActiveCall.value ?: return
+        if (currentCall.sessionId != sessionId) return
+        if (serverCall == null) {
+            if (currentCall.callId != currentCall.clientRequestId &&
+                mutableActiveCall.compareAndSet(currentCall, null)
+            ) {
+                mutableEvents.emit(RemoteEvent.CallEnded(currentCall.callId, sessionId, "ENDED"))
+            }
+            return
+        }
+        val matchesCall = serverCall.callId == currentCall.callId ||
+            (currentCall.isInitiator && currentCall.phase == CallPhase.Requesting)
+        if (!matchesCall) return
+
+        when (serverCall.status) {
+            "RINGING" -> {
+                if (currentCall.isInitiator &&
+                    currentCall.phase == CallPhase.Requesting &&
+                    currentCall.callId != serverCall.callId
+                ) {
+                    mutableActiveCall.compareAndSet(
+                        currentCall,
+                        currentCall.copy(callId = serverCall.callId),
+                    )
+                }
+            }
+
+            "REJECTED" -> {
+                if (mutableActiveCall.compareAndSet(currentCall, null)) {
+                    mutableEvents.emit(
+                        RemoteEvent.CallRejected(serverCall.callId, sessionId, serverCall.reason),
+                    )
+                }
+            }
+
+            "CANCELLED" -> {
+                if (mutableActiveCall.compareAndSet(currentCall, null)) {
+                    mutableEvents.emit(
+                        RemoteEvent.CallCancelled(serverCall.callId, sessionId, serverCall.reason),
+                    )
+                }
+            }
+
+            "TIMEOUT" -> {
+                if (mutableActiveCall.compareAndSet(currentCall, null)) {
+                    mutableEvents.emit(
+                        RemoteEvent.CallTimeout(serverCall.callId, sessionId, serverCall.reason),
+                    )
+                }
+            }
+
+            "ENDED" -> {
+                if (mutableActiveCall.compareAndSet(currentCall, null)) {
+                    mutableEvents.emit(
+                        RemoteEvent.CallEnded(serverCall.callId, sessionId, serverCall.reason),
+                    )
+                }
+            }
         }
     }
 

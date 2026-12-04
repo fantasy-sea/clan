@@ -45,6 +45,10 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import com.fantaysea.clan.data.model.ActiveCall
 import com.fantaysea.clan.data.model.CallPhase
 import com.fantaysea.clan.media.CallAudioState
+import androidx.compose.material3.SnackbarHostState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 /**
  * 申请麦克风权限并回调；已授权时直接执行 [onGranted]。
@@ -263,4 +267,21 @@ internal fun formatCallTime(totalSeconds: Int): String {
     val m = totalSeconds / 60
     val s = totalSeconds % 60
     return "${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}"
+}
+
+/**
+ * 立即展示最新提示：先取消排队协程并关闭当前展示中的 Snackbar，
+ * 防止通话终态提示（如「对方拒绝通话」）被前置操作失败提示阻塞 4 秒。
+ */
+internal class LatestSnackbarController(
+    private val hostState: SnackbarHostState,
+    private val scope: CoroutineScope,
+) {
+    private var currentJob: Job? = null
+
+    fun show(message: String) {
+        currentJob?.cancel()
+        hostState.currentSnackbarData?.dismiss()
+        currentJob = scope.launch { hostState.showSnackbar(message) }
+    }
 }

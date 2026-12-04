@@ -27,15 +27,9 @@
 
 - Android 版本 >= 12
 
-### 本地调试服务端地址
+### 服务端地址
 
-Debug 包的 API 地址优先取 Gradle 属性 `CLAN_API_BASE_URL`，其次取 `local.properties` 中的 `clan.apiBaseUrl`（该文件已被 gitignore），最后才使用 `app/build.gradle.kts` 的默认值。手机必须能访问该地址的 8080 端口；修改地址后需要重新构建安装。例如：
-
-```properties
-clan.apiBaseUrl=http://192.168.110.2:8080/
-```
-
-也可以临时用 `.\gradlew.bat :app:installDebug -PCLAN_API_BASE_URL=http://192.168.110.2:8080/` 覆盖。
+服务端地址按构建类型固定：Debug（测试）连本地服务 `http://192.168.110.2:8080/`，Release（正式）连公网服务 `http://121.41.87.116/`，见 `app/build.gradle.kts` 的 `buildTypes`。手机必须能访问对应地址的 8080 端口；修改地址后需要重新构建安装。
 
 ## 技术说明
 
